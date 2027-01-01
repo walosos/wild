@@ -351,7 +351,7 @@
 //! alignment=N: Type: Integer. Asserts that the symbol's address is a multiple of N.
 //!
 //! address=N: Type: Integer. Asserts the absolute address of the symbol in the binary.
-//! For Wasm global exports, asserts the `i32.const` initializer.
+//! For Wasm global exports, asserts the `i32.const`/`i64.const` initializer.
 //!
 //! size=N: Type: Integer. Asserts the st_size of the symbol. Useful for verifying that
 //! size-changing relaxations (e.g. RISC-V call relaxation) were applied.
@@ -600,7 +600,9 @@ struct WasmModuleInfo {
     function_imports: Vec<(String, String)>,
     func_types: Vec<wasmparser::FuncType>,
     imported_global_count: u32,
+    defined_global_types: Vec<wasmparser::ValType>,
     defined_global_i32: Vec<Option<i32>>,
+    defined_global_i64: Vec<Option<i64>>,
     export_global_indices: HashMap<String, u32>,
     memories: Vec<wasmparser::MemoryType>,
     memory_imports: Vec<(String, String, wasmparser::MemoryType)>,
@@ -610,6 +612,14 @@ fn i32_const_from_expr(expr: &wasmparser::ConstExpr<'_>) -> Option<i32> {
     let mut reader = expr.get_operators_reader();
     match reader.read().ok()? {
         wasmparser::Operator::I32Const { value } => Some(value),
+        _ => None,
+    }
+}
+
+fn i64_const_from_expr(expr: &wasmparser::ConstExpr<'_>) -> Option<i64> {
+    let mut reader = expr.get_operators_reader();
+    match reader.read().ok()? {
+        wasmparser::Operator::I64Const { value } => Some(value),
         _ => None,
     }
 }
@@ -627,7 +637,9 @@ impl WasmModuleInfo {
         let mut function_imports = Vec::new();
         let mut func_types = Vec::new();
         let mut imported_global_count = 0u32;
+        let mut defined_global_types = Vec::new();
         let mut defined_global_i32 = Vec::new();
+        let mut defined_global_i64 = Vec::new();
         let mut export_global_indices = HashMap::new();
         let mut memories = Vec::new();
         let mut memory_imports = Vec::new();
@@ -696,7 +708,9 @@ impl WasmModuleInfo {
                         let global = global.with_context(|| {
                             format!("Invalid global entry in {}", path.display())
                         })?;
+                        defined_global_types.push(global.ty.content_type);
                         defined_global_i32.push(i32_const_from_expr(&global.init_expr));
+                        defined_global_i64.push(i64_const_from_expr(&global.init_expr));
                     }
                 }
                 Payload::ExportSection(section) => {
@@ -741,7 +755,9 @@ impl WasmModuleInfo {
             function_imports,
             func_types,
             imported_global_count,
+            defined_global_types,
             defined_global_i32,
+            defined_global_i64,
             export_global_indices,
             memories,
             memory_imports,
@@ -752,6 +768,18 @@ impl WasmModuleInfo {
         let index = *self.export_global_indices.get(name)?;
         let defined = index.checked_sub(self.imported_global_count)?;
         self.defined_global_i32.get(defined as usize).copied()?
+    }
+
+    fn exported_global_i64(&self, name: &str) -> Option<i64> {
+        let index = *self.export_global_indices.get(name)?;
+        let defined = index.checked_sub(self.imported_global_count)?;
+        self.defined_global_i64.get(defined as usize).copied()?
+    }
+
+    fn exported_global_type(&self, name: &str) -> Option<wasmparser::ValType> {
+        let index = *self.export_global_indices.get(name)?;
+        let defined = index.checked_sub(self.imported_global_count)?;
+        self.defined_global_types.get(defined as usize).copied()
     }
 
     fn format_sorted(names: &HashSet<String>) -> String {
@@ -819,6 +847,7 @@ impl WasmModuleInfo {
         &self,
         expected: &[ExpectedSymtabEntry],
         absent: &HashSet<String>,
+        expected_pointer_type: wasmparser::ValType,
         linker_name: &str,
     ) -> Result {
         for exp in expected {
@@ -843,19 +872,43 @@ impl WasmModuleInfo {
                 found()
             );
             if let Some(expected_init) = exp.assertions.absolute_address {
-                let Some(actual) = self.exported_global_i32(&exp.name) else {
+                enum Actual {
+                    I32(i32),
+                    I64(i64),
+                }
+                let actual_type = self.exported_global_type(&exp.name);
+                ensure!(
+                    actual_type == Some(expected_pointer_type),
+                    "Expected global `{}` with address {expected_init} to have type \
+                     {expected_pointer_type} in {linker_name} output ({}), found {actual_type:?}",
+                    exp.name,
+                    self.path.display()
+                );
+                let actual = match actual_type {
+                    Some(wasmparser::ValType::I64) => {
+                        self.exported_global_i64(&exp.name).map(Actual::I64)
+                    }
+                    Some(wasmparser::ValType::I32) => {
+                        self.exported_global_i32(&exp.name).map(Actual::I32)
+                    }
+                    _ => None,
+                };
+                let Some(actual) = actual else {
                     bail!(
-                        "Expected global export `{}` with i32.const {expected_init} in {linker_name} \
-                         output ({}), but it is not an i32 global",
+                        "Expected global export `{}` with address {expected_init} in {linker_name} \
+                         output ({}), but it has no matching const initializer",
                         exp.name,
                         self.path.display()
                     );
                 };
-                let actual_u64 = u64::from(actual as u32);
+                let (actual_u64, actual_display) = match actual {
+                    Actual::I32(actual) => (u64::from(actual as u32), actual.to_string()),
+                    Actual::I64(actual) => (actual as u64, actual.to_string()),
+                };
                 ensure!(
                     actual_u64 == expected_init,
-                    "Expected global `{}` i32.const {expected_init} in {linker_name} output ({}), \
-                     found {actual}",
+                    "Expected global `{}` address {expected_init} in {linker_name} output ({}), \
+                     found {actual_display}",
                     exp.name,
                     self.path.display()
                 );
@@ -1294,6 +1347,8 @@ enum Architecture {
     Ppc64,
     #[strum(serialize = "wasm32")]
     Wasm32,
+    #[strum(serialize = "wasm64")]
+    Wasm64,
 }
 
 const ALL_ARCHITECTURES: &[Architecture] = &[
@@ -1312,7 +1367,9 @@ impl Architecture {
             Architecture::RiscV64 => "elf64lriscv",
             Architecture::LoongArch64 => "elf64loongarch",
             Architecture::Ppc64 => "elf64lppc",
-            Architecture::Wasm32 => panic!("Wasm has no ELF emulation name"),
+            Architecture::Wasm32 | Architecture::Wasm64 => {
+                panic!("Wasm has no ELF emulation name")
+            }
         }
     }
 
@@ -1342,13 +1399,14 @@ impl Architecture {
                 }
             }
             PlatformKind::MachO => format!("{}-apple-darwin", self.darwin_arch_name()),
-            PlatformKind::Wasm => "wasm32".to_owned(),
+            PlatformKind::Wasm => self.to_string(),
         }
     }
 
     fn default_target_triple_rustc(self, platform: PlatformKind) -> String {
         match (platform, self) {
             (PlatformKind::Elf, Architecture::RiscV64) => "riscv64gc-unknown-linux-gnu".to_string(),
+            (PlatformKind::Wasm, Architecture::Wasm64) => "wasm64-unknown-unknown".to_string(),
             (PlatformKind::Wasm, _) => "wasm32-wasip1".to_string(),
             _ => self.default_target_triple(platform),
         }
@@ -1407,7 +1465,9 @@ fn dynamic_linker_path(cross_arch: Option<Architecture>) -> &'static str {
         Some(Architecture::RiscV64) => "/lib/ld-linux-riscv64-lp64d.so.1",
         Some(Architecture::LoongArch64) => "/lib/ld-linux-loongarch-lp64d.so.1",
         Some(Architecture::Ppc64) => "/lib64/ld64.so.2",
-        Some(Architecture::Wasm32) => panic!("Wasm has no dynamic linker"),
+        Some(Architecture::Wasm32 | Architecture::Wasm64) => {
+            panic!("Wasm has no dynamic linker")
+        }
     }
 }
 
@@ -2339,7 +2399,11 @@ impl Config {
             expect_stdout: Default::default(),
             active_malfunction: None,
             cross_enabled: true,
-            support_architectures: platform.supported_architectures().to_owned(),
+            support_architectures: if platform == PlatformKind::Wasm {
+                vec![Architecture::Wasm32]
+            } else {
+                platform.supported_architectures().to_owned()
+            },
             requires_glibc: false,
             requires_glibc_version: None,
             requires_sframe_backtrace: false,
@@ -3832,7 +3896,7 @@ fn build_linker_input(
                 linker.link_intermediate(&objects, &obj_path, &config, cross_arch, kind)?;
             let assertions = Assertions::default();
             assertions
-                .check_path(&out.path, linker)
+                .check_path(&out.path, linker, config.arch)
                 .with_context(|| format!("Assertions failed for `{}`", out.path.display()))?;
 
             if let Some(fat_kind) = dep.input_type.fat_kind() {
@@ -4845,6 +4909,9 @@ impl LinkCommand {
                             }
                         }
                         PlatformKind::Wasm => {
+                            if config.arch == Architecture::Wasm64 {
+                                command.arg("-m").arg("wasm64");
+                            }
                             let primary_wat = config
                                 .test_src_dir
                                 .join(format!("{}.wat", config.test_name));
@@ -5406,7 +5473,11 @@ impl Assertions {
             return Ok(());
         }
 
-        self.check_path(&link_output.binary, &link_output.linker_used)?;
+        self.check_path(
+            &link_output.binary,
+            &link_output.linker_used,
+            link_output.command.config.arch,
+        )?;
         self.check_output_files(link_output)?;
         Ok(())
     }
@@ -5431,7 +5502,7 @@ impl Assertions {
         Ok(())
     }
 
-    fn check_path(&self, path: &PathBuf, linker_used: &Linker) -> Result {
+    fn check_path(&self, path: &PathBuf, linker_used: &Linker, arch: Architecture) -> Result {
         let bytes =
             std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
 
@@ -5446,7 +5517,7 @@ impl Assertions {
 
         // For Wasm modules.
         if bytes.starts_with(b"\0asm") {
-            return self.check_wasm_path(path, linker_used);
+            return self.check_wasm_path(path, linker_used, arch);
         }
 
         let obj = object::File::parse(bytes.as_slice())?;
@@ -5566,7 +5637,7 @@ impl Assertions {
         Ok(())
     }
 
-    fn check_wasm_path(&self, path: &Path, linker_used: &Linker) -> Result {
+    fn check_wasm_path(&self, path: &Path, linker_used: &Linker, arch: Architecture) -> Result {
         // Allowlist of assertion fields implemented for Wasm.
         let supported = Assertions {
             max_file_size: self.max_file_size,
@@ -5613,7 +5684,16 @@ impl Assertions {
         )?;
         info.ensure_func_type_count(self.expected_func_type_count, linker_name)?;
         info.ensure_func_types_unique(linker_name)?;
-        info.ensure_exports(&self.expected_symtab_entries, &self.no_sym, linker_name)?;
+        let expected_pointer_type = match arch {
+            Architecture::Wasm64 => wasmparser::ValType::I64,
+            _ => wasmparser::ValType::I32,
+        };
+        info.ensure_exports(
+            &self.expected_symtab_entries,
+            &self.no_sym,
+            expected_pointer_type,
+            linker_name,
+        )?;
         info.ensure_shared_memory(self.expect_shared_memory, linker_name)?;
         info.ensure_memory_import(self.expected_memory_import.as_ref(), linker_name)?;
         self.verify_strings(&info.bytes)?;
@@ -9016,7 +9096,7 @@ impl PlatformKind {
         match self {
             PlatformKind::Elf => ALL_ARCHITECTURES,
             PlatformKind::MachO => &[Architecture::AArch64],
-            PlatformKind::Wasm => &[Architecture::Wasm32],
+            PlatformKind::Wasm => &[Architecture::Wasm32, Architecture::Wasm64],
         }
     }
 

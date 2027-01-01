@@ -7,7 +7,6 @@ use crate::args::Modifiers;
 use crate::args::VersionMode;
 use crate::args::parse_number;
 use crate::bail;
-use crate::error::Context as _;
 use crate::error::Result;
 use crate::platform;
 use crate::platform::Args as _;
@@ -23,7 +22,7 @@ pub(crate) const WASM_PAGE_ALIGNMENT: Alignment = Alignment { exponent: 16 };
 pub(crate) const WASM_PAGE_SIZE: u64 = WASM_PAGE_ALIGNMENT.value();
 
 /// Default main stack size.
-pub(crate) const DEFAULT_STACK_SIZE: u32 = 64 * 1024;
+pub(crate) const DEFAULT_STACK_SIZE: u64 = 64 * 1024;
 
 /// Default entry symbol for Wasm command modules.
 pub(crate) const DEFAULT_ENTRY: &str = "_start";
@@ -46,7 +45,10 @@ pub struct WasmArgs {
     pub(crate) extra_features: Vec<String>,
     pub(crate) check_features: bool,
     pub(crate) export_memory: Option<String>,
-    pub(crate) z_stack_size: u32,
+    /// Explicit WASM target set via `-m wasm32` or `-m wasm64`. When `None`, the target
+    /// is inferred from the input objects.
+    pub(crate) is_64: Option<bool>,
+    pub(crate) z_stack_size: u64,
     // Since LLVM 22, the default option is true.
     pub(crate) stack_first: bool,
     // Entry symbol name. Defaults to `DEFAULT_ENTRY`.
@@ -107,6 +109,7 @@ impl Default for WasmArgs {
             check_features: true,
             export_symbols: Vec::new(),
             required_export_symbols: Vec::new(),
+            is_64: None,
             z_stack_size: DEFAULT_STACK_SIZE,
             stack_first: true,
             entry: Some(DEFAULT_ENTRY.to_owned()),
@@ -411,7 +414,14 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
         .declare_with_param()
         .prefix("m")
         .help("Set target architecture")
-        .sub_option("wasm32", "Wasm32 target", |_args, _| Ok(()))
+        .sub_option("wasm32", "Wasm32 target", |args, _| {
+            args.is_64 = Some(false);
+            Ok(())
+        })
+        .sub_option("wasm64", "Wasm64 target", |args, _| {
+            args.is_64 = Some(true);
+            Ok(())
+        })
         .execute(|_args, _modifier_stack, value| {
             bail!("-m {value} is not supported for Wasm");
         });
@@ -428,9 +438,7 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
             "stack-size=",
             "Set the main stack size in linear memory",
             |args, _, value| {
-                let size = parse_number(value)?;
-                args.z_stack_size = u32::try_from(size)
-                    .with_context(|| format!("-z stack-size is too large for Wasm32: {size}"))?;
+                args.z_stack_size = parse_number(value)?;
                 Ok(())
             },
         )

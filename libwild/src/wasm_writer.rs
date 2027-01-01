@@ -32,7 +32,7 @@ use crate::wasm::demangle_symbol_name;
 use crate::wasm::output_data_has_passive;
 use crate::wasm::output_data_segment_count;
 use crate::wasm::output_section_id;
-use crate::wasm::relocation_type_to_string;
+use crate::wasm::reloc_is_64;
 use crate::wasm::section_id;
 use crate::wasm::wasm_symbol_name_str;
 use hashbrown::HashMap;
@@ -88,10 +88,27 @@ fn write_sleb128_5(buf: &mut [u8; 5], value: i32) {
     buf[4] = last | sign_ext;
 }
 
+/// Write `value` as a 10-byte fixed-width unsigned LEB128.
+fn write_uleb128_10(buf: &mut [u8; 10], value: u64) {
+    for (i, byte) in buf.iter_mut().take(9).enumerate() {
+        *byte = ((value >> (7 * i)) as u8 & 0x7f) | 0x80;
+    }
+    buf[9] = ((value >> 63) & 0x01) as u8;
+}
+
+/// Write `value` as a 10-byte fixed-width signed LEB128, sign-extended to 70 bits.
+fn write_sleb128_10(buf: &mut [u8; 10], value: i64) {
+    let v = value as u64;
+    for (i, byte) in buf.iter_mut().take(9).enumerate() {
+        *byte = ((v >> (7 * i)) as u8 & 0x7f) | 0x80;
+    }
+    buf[9] = if value < 0 { 0x7f } else { 0x00 };
+}
+
 pub(crate) fn apply_relocation(
     bytes: &mut [u8],
     reloc: &WasmRelocation,
-    value: u32,
+    value: u64,
 ) -> crate::error::Result<()> {
     let offset = reloc.offset as usize;
     let size = reloc.slot_size();
@@ -109,7 +126,12 @@ pub(crate) fn apply_relocation(
         | RelocationType::EventIndexLeb
         | RelocationType::TableNumberLeb => {
             let buf: &mut [u8; 5] = slot.try_into().expect("slot_size returned 5");
+            let value = u32::try_from(value).context("Wasm relocation value out of range")?;
             write_uleb128_5(buf, value);
+        }
+        RelocationType::MemoryAddrLeb64 => {
+            let buf: &mut [u8; 10] = slot.try_into().expect("slot_size returned 10");
+            write_uleb128_10(buf, value);
         }
         RelocationType::TableIndexSleb
         | RelocationType::TableIndexRelSleb
@@ -117,42 +139,58 @@ pub(crate) fn apply_relocation(
         | RelocationType::MemoryAddrRelSleb
         | RelocationType::MemoryAddrTlsSleb => {
             let buf: &mut [u8; 5] = slot.try_into().expect("slot_size returned 5");
+            let value = u32::try_from(value).context("Wasm relocation value out of range")?;
             write_sleb128_5(buf, value as i32);
+        }
+        RelocationType::TableIndexSleb64
+        | RelocationType::TableIndexRelSleb64
+        | RelocationType::MemoryAddrSleb64
+        | RelocationType::MemoryAddrRelSleb64
+        | RelocationType::MemoryAddrTlsSleb64 => {
+            let buf: &mut [u8; 10] = slot.try_into().expect("slot_size returned 10");
+            write_sleb128_10(buf, value as i64);
         }
         RelocationType::TableIndexI32
         | RelocationType::MemoryAddrI32
         | RelocationType::FunctionOffsetI32
         | RelocationType::SectionOffsetI32
         | RelocationType::GlobalIndexI32
-        | RelocationType::FunctionIndexI32 => {
+        | RelocationType::FunctionIndexI32
+        | RelocationType::MemoryAddrLocrelI32 => {
+            let value = u32::try_from(value).context("Wasm relocation value out of range")?;
             slot.copy_from_slice(&value.to_le_bytes());
         }
-        other => bail!(
-            "unsupported Wasm relocation type {}",
-            relocation_type_to_string(other)
-        ),
+        RelocationType::TableIndexI64
+        | RelocationType::MemoryAddrI64
+        | RelocationType::FunctionOffsetI64 => {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
     }
     Ok(())
 }
 
-fn reloc_value_with_addend(base: u32, addend: i64) -> Result<u32> {
-    let value = i64::from(base)
-        .checked_add(addend)
-        .context("Wasm relocation value overflow")?;
-    u32::try_from(value).context("Wasm relocation value out of range")
-}
-
 /// Apply addend policy. Relative table/memory bases already include the addend.
-fn finalize_reloc_value(reloc: &WasmRelocation, base: u32) -> Result<u32> {
+fn finalize_reloc_value(reloc: &WasmRelocation, base: u64) -> Result<u64> {
     if matches!(
         reloc.ty,
         RelocationType::MemoryAddrRelSleb
+            | RelocationType::MemoryAddrRelSleb64
             | RelocationType::TableIndexRelSleb
+            | RelocationType::TableIndexRelSleb64
             | RelocationType::MemoryAddrTlsSleb
+            | RelocationType::MemoryAddrTlsSleb64
     ) {
         Ok(base)
+    } else if reloc_is_64(reloc.ty) {
+        base.checked_add_signed(reloc.addend)
+            .context("Wasm relocation value overflow")
     } else {
-        reloc_value_with_addend(base, reloc.addend)
+        let value = i64::try_from(base)
+            .context("Wasm relocation value overflow")?
+            .checked_add(reloc.addend)
+            .context("Wasm relocation value overflow")?;
+        let value = u32::try_from(value).context("Wasm relocation value out of range")?;
+        Ok(u64::from(value))
     }
 }
 
@@ -161,8 +199,8 @@ fn apply_resolved_reloc(
     reloc: &WasmRelocation,
     symbols: &[WasmSymbol],
     function_table_slots: &[u32],
-    memory_base: u32,
-    tls_base: u32,
+    memory_base: u64,
+    tls_base: u64,
     buf: &mut [u8],
 ) -> Result<()> {
     let base =
@@ -182,8 +220,8 @@ fn apply_section_reloc(
     local_base: u32,
     symbols: &[WasmSymbol],
     function_table_slots: &[u32],
-    memory_base: u32,
-    tls_base: u32,
+    memory_base: u64,
+    tls_base: u64,
     in_tls_template: bool,
     buf: &mut [u8],
 ) -> Result<()> {
@@ -518,6 +556,7 @@ fn write_data_section(wasm_layout: &WasmLayout<'_>, out: &mut [u8]) -> Result<()
                     function_table_slots,
                     memory_base,
                     tls_base,
+                    wasm_layout.is_64,
                 )
             })?;
     }
@@ -532,8 +571,9 @@ fn write_data_segment(
     object_relocs: &[WasmRelocation],
     symbols: &[WasmSymbol],
     function_table_slots: &[u32],
-    memory_base: u32,
-    tls_base: u32,
+    memory_base: u64,
+    tls_base: u64,
+    is_64: bool,
 ) -> Result<()> {
     ensure!(
         out.len() == segment.encoded_output_size as usize,
@@ -549,12 +589,12 @@ fn write_data_segment(
     } else if segment.output_memory_index == 0 {
         out[pos] = 0x00;
         pos += 1;
-        pos = write_active_offset_expr(out, pos, segment.output_memory_offset)?;
+        pos = write_active_offset_expr(out, pos, segment.output_memory_offset, is_64)?;
     } else {
         out[pos] = 0x02;
         pos += 1;
         pos += write_uleb128(&mut out[pos..], u64::from(segment.output_memory_index));
-        pos = write_active_offset_expr(out, pos, segment.output_memory_offset)?;
+        pos = write_active_offset_expr(out, pos, segment.output_memory_offset, is_64)?;
     }
 
     let data_len = segment.data.len() as u64;
@@ -584,12 +624,23 @@ fn write_data_segment(
     Ok(())
 }
 
-fn write_active_offset_expr(out: &mut [u8], mut pos: usize, offset: u32) -> Result<usize> {
-    out[pos] = 0x41;
-    pos += 1;
-    let offset_i32 = i32::try_from(offset)
-        .with_context(|| format!("Wasm data segment memory offset {offset}"))?;
-    pos += write_sleb128(&mut out[pos..], i64::from(offset_i32));
+fn write_active_offset_expr(
+    out: &mut [u8],
+    mut pos: usize,
+    offset: u64,
+    is_64: bool,
+) -> Result<usize> {
+    if is_64 {
+        out[pos] = 0x42;
+        pos += 1;
+        pos += write_sleb128(&mut out[pos..], offset as i64);
+    } else {
+        out[pos] = 0x41;
+        pos += 1;
+        let offset_i32 = i32::try_from(offset)
+            .with_context(|| format!("Wasm data segment memory offset {offset}"))?;
+        pos += write_sleb128(&mut out[pos..], i64::from(offset_i32));
+    }
     out[pos] = 0x0b;
     pos += 1;
     Ok(pos)
@@ -679,12 +730,16 @@ pub(crate) fn build_table_section(tables: &[wasmparser::TableType]) -> Result<Ta
 }
 
 /// One active element segment on table 0 at offset 1 (functions occupy slots 1..).
-pub(crate) fn build_element_section(element_functions: &[u32]) -> ElementSection {
+pub(crate) fn build_element_section(element_functions: &[u32], is_64: bool) -> ElementSection {
     let mut section = ElementSection::new();
     if element_functions.is_empty() {
         return section;
     }
-    let offset = ConstExpr::i32_const(1);
+    let offset = if is_64 {
+        ConstExpr::i64_const(1)
+    } else {
+        ConstExpr::i32_const(1)
+    };
     section.active(
         Some(0),
         &offset,
@@ -933,7 +988,7 @@ pub(crate) fn encode_metadata_sections(
 
     if !layout.element_functions.is_empty() {
         timing_phase!("Encode Wasm element section");
-        let element_section = build_element_section(&layout.element_functions);
+        let element_section = build_element_section(&layout.element_functions, layout.is_64);
         encoded.element = Some(encode_wasm_section(&element_section));
     }
 
@@ -1414,4 +1469,57 @@ pub(crate) fn build_target_features_section<'a>(
         name: Cow::Borrowed(TARGET_FEATURES_SECTION_NAME),
         data: Cow::Owned(payload),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_width_uleb128_10_roundtrip() {
+        for value in [
+            0,
+            1,
+            127,
+            128,
+            u64::from(u32::MAX),
+            u64::from(u32::MAX) + 1,
+            1u64 << 40,
+            i64::MAX as u64,
+            1u64 << 63,
+            u64::MAX,
+        ] {
+            let mut buf = [0u8; 10];
+            write_uleb128_10(&mut buf, value);
+            let mut cursor: &[u8] = &buf;
+            let decoded = leb128::read::unsigned(&mut cursor).unwrap();
+            assert_eq!(decoded, value, "value={value:#x}");
+            assert!(cursor.is_empty(), "value={value:#x}");
+        }
+    }
+
+    #[test]
+    fn fixed_width_sleb128_10_roundtrip() {
+        for value in [
+            0,
+            1,
+            -1,
+            127,
+            128,
+            -128,
+            i64::from(i32::MAX),
+            i64::from(i32::MIN),
+            1i64 << 40,
+            -(1i64 << 40),
+            i64::MAX,
+            i64::MIN,
+        ] {
+            let mut buf = [0u8; 10];
+            write_sleb128_10(&mut buf, value);
+            let mut cursor: &[u8] = &buf;
+            let decoded = leb128::read::signed(&mut cursor).unwrap();
+            assert_eq!(decoded, value, "value={value}");
+            assert!(cursor.is_empty(), "value={value}");
+        }
+    }
 }

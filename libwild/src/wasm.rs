@@ -178,7 +178,7 @@ pub(crate) mod section_id {
 pub(crate) const STANDARD_SECTION_LOOKUP_LEN: usize = section_id::MAX as usize + 1;
 
 /// Default `__table_base` for non-PIC executables.
-const DEFAULT_TABLE_BASE: u32 = 1;
+const DEFAULT_TABLE_BASE: u64 = 1;
 
 /// The custom-section name used for the linker metadata.
 pub(crate) const LINKING_SECTION_NAME: &str = "linking";
@@ -195,22 +195,13 @@ pub(crate) const TARGET_FEATURE_PREFIX_USED: u8 = b'+';
 pub(crate) const TARGET_FEATURE_PREFIX_DISALLOWED: u8 = b'-';
 
 /// Default static data base for linker-produced executables.
-const LINKER_MEMORY_BASE: u32 = 1024;
+const LINKER_MEMORY_BASE: u64 = 1024;
 
 /// Empty function body: zero locals + `end`.
 const EMPTY_FUNCTION_BODY: &[u8] = &[0x00, 0x0b];
 
 /// Undefined weak function stubs.
 const UNREACHABLE_FUNCTION_BODY: &[u8] = &[0x00, 0x00, 0x0b];
-
-/// `i32.const` body for `LINKER_MEMORY_BASE`.
-const LINKER_MEMORY_BASE_INIT_EXPR: &[u8] = &[0x41, 0x80, 0x08];
-
-/// `i32.const 0` for `__tls_base` and GOT slots.
-const ZERO_I32_INIT_EXPR: &[u8] = &[0x41, 0x00];
-
-/// `i32.const 1` for `DEFAULT_TABLE_BASE`.
-const DEFAULT_TABLE_BASE_INIT_EXPR: &[u8] = &[0x41, 0x01];
 
 /// Sentinel for a GC'd Wasm index slot.
 pub(crate) const WASM_DEAD_INDEX: u32 = u32::MAX;
@@ -244,6 +235,10 @@ pub(crate) struct File<'data> {
     /// Entries from the `target_features` custom section, if present.
     #[debug(skip)]
     pub(crate) target_features: Vec<WasmTargetFeature<'data>>,
+
+    /// Target architecture from the linking section, if present (`wasm32` or `wasm64`).
+    #[debug(skip)]
+    pub(crate) target_arch: Option<&'data str>,
 
     pub(crate) num_function_imports: u32,
     pub(crate) num_global_imports: u32,
@@ -471,26 +466,7 @@ impl WasmRelocation {
 
     /// Width in bytes of the slot this relocation overwrites.
     pub(crate) fn slot_size(&self) -> usize {
-        match self.ty {
-            RelocationType::FunctionIndexLeb
-            | RelocationType::TableIndexSleb
-            | RelocationType::TableIndexRelSleb
-            | RelocationType::MemoryAddrLeb
-            | RelocationType::MemoryAddrSleb
-            | RelocationType::MemoryAddrRelSleb
-            | RelocationType::MemoryAddrTlsSleb
-            | RelocationType::TypeIndexLeb
-            | RelocationType::GlobalIndexLeb
-            | RelocationType::EventIndexLeb
-            | RelocationType::TableNumberLeb => 5,
-            RelocationType::TableIndexI32
-            | RelocationType::MemoryAddrI32
-            | RelocationType::FunctionOffsetI32
-            | RelocationType::SectionOffsetI32
-            | RelocationType::GlobalIndexI32
-            | RelocationType::FunctionIndexI32 => 4,
-            _ => 0,
-        }
+        self.ty.extent()
     }
 }
 
@@ -542,7 +518,7 @@ pub(crate) struct WasmDataSegmentLayout<'data> {
     /// Output memory index after index remapping. Unused for passive segments.
     pub(crate) output_memory_index: u32,
     /// Byte offset within linear memory, or within the TLS block for a shared-memory template.
-    pub(crate) output_memory_offset: u32,
+    pub(crate) output_memory_offset: u64,
     /// Encoded size of this segment within the output data section payload.
     pub(crate) encoded_output_size: u32,
     /// Passive segments are not placed in linear memory.
@@ -1518,6 +1494,7 @@ impl<'data> platform::RelocationList<'data> for RelocationList<'data> {
 
 #[derive(Debug, Default)]
 pub(crate) struct WasmLayout<'data> {
+    pub(crate) is_64: bool,
     pub(crate) output_types: Vec<wasmparser::FuncType>,
     pub(crate) imports: Vec<OutputImport<'data>>,
     pub(crate) function_type_indices: Vec<u32>,
@@ -1528,14 +1505,14 @@ pub(crate) struct WasmLayout<'data> {
     pub(crate) tables: Vec<wasmparser::TableType>,
     pub(crate) element_functions: Vec<u32>,
     pub(crate) function_table_slots: Vec<u32>,
-    pub(crate) memory_base: u32,
-    pub(crate) tls_base: u32,
+    pub(crate) memory_base: u64,
+    pub(crate) tls_base: u64,
     pub(crate) shared_memory_tls: bool,
-    pub(crate) tls_size: u32,
-    pub(crate) tls_align: u32,
+    pub(crate) tls_size: u64,
+    pub(crate) tls_align: u64,
     /// Start-function index. Set only for `__wasm_init_memory`.
     pub(crate) start_function: Option<u32>,
-    pub(crate) data_end: u32,
+    pub(crate) data_end: u64,
     pub(crate) unsupported_output: Vec<&'static str>,
     pub(crate) object_index_maps: Vec<WasmObjectIndexMap>,
     pub(crate) object_data_layouts: Vec<Vec<WasmDataSegmentLayout<'data>>>,
@@ -1665,6 +1642,121 @@ fn collect_target_feature_sets<'data>(
     Ok((used, disallowed))
 }
 
+/// Determine whether an input object targets wasm64.
+///
+/// Prefer explicit metadata (the linking `target_arch` subsection), then memory and table types,
+/// then the `memory64` target feature. Conflicting signals are rejected rather than silently
+/// picking one.
+fn detect_object_is_64(
+    file: &File<'_>,
+    memory_imports: &[MemoryType],
+    memories: &[MemoryType],
+    table_imports: &[wasmparser::TableType],
+) -> Result<Option<bool>> {
+    let mut result: Option<(bool, &str)> = None;
+    let mut record = |is_64: bool, source: &'static str| -> Result {
+        if let Some((previous, previous_source)) = result
+            && previous != is_64
+        {
+            bail!(
+                "conflicting Wasm target architecture information: {previous_source} indicates \
+                 wasm{}, but {source} indicates wasm{}",
+                if previous { 64 } else { 32 },
+                if is_64 { 64 } else { 32 },
+            );
+        }
+        result.get_or_insert((is_64, source));
+        Ok(())
+    };
+
+    if let Some(arch) = file.target_arch {
+        let is_64 = match arch {
+            "wasm32" => false,
+            "wasm64" => true,
+            other => bail!("unsupported Wasm target architecture `{other}`"),
+        };
+        record(is_64, "linking target_arch")?;
+    }
+
+    let mut saw_32_memory = false;
+    let mut saw_64_memory = false;
+    for memory in memory_imports.iter().chain(memories) {
+        if memory.memory64 {
+            saw_64_memory = true;
+        } else {
+            saw_32_memory = true;
+        }
+    }
+    if saw_32_memory && saw_64_memory {
+        bail!("Wasm object mixes 32-bit and 64-bit memories");
+    }
+    if saw_64_memory {
+        record(true, "memory type")?;
+    } else if saw_32_memory {
+        record(false, "memory type")?;
+    }
+
+    let mut saw_32_table = false;
+    let mut saw_64_table = false;
+    for table in table_imports {
+        if table.table64 {
+            saw_64_table = true;
+        } else {
+            saw_32_table = true;
+        }
+    }
+    if saw_32_table && saw_64_table {
+        bail!("Wasm object mixes 32-bit and 64-bit tables");
+    }
+    if saw_64_table {
+        record(true, "table type")?;
+    } else if saw_32_table {
+        record(false, "table type")?;
+    }
+
+    for feature in &file.target_features {
+        if feature.name == "memory64" {
+            match feature.prefix {
+                TARGET_FEATURE_PREFIX_USED => record(true, "target_features")?,
+                TARGET_FEATURE_PREFIX_DISALLOWED => record(false, "target_features")?,
+                other => bail!(
+                    "unrecognized target_features prefix 0x{other:02x} for feature `memory64`"
+                ),
+            }
+        }
+    }
+
+    Ok(result.map(|(is_64, _)| is_64))
+}
+
+fn layout_is_64(inputs: &[WasmObjectLayoutInput<'_>], explicit: Option<bool>) -> Result<bool> {
+    let mut any_32 = false;
+    let mut any_64 = false;
+    for input in inputs {
+        match input.is_64 {
+            Some(true) => any_64 = true,
+            Some(false) => any_32 = true,
+            None => {}
+        }
+    }
+    ensure!(
+        !(any_32 && any_64),
+        "cannot link wasm32 and wasm64 objects together"
+    );
+    let inferred = any_64;
+    if let Some(explicit) = explicit {
+        let mismatch = (explicit && any_32) || (!explicit && any_64);
+        ensure!(
+            !mismatch,
+            "Wasm object architecture does not match the requested target (-m {})",
+            if explicit { "wasm64" } else { "wasm32" }
+        );
+        Ok(explicit)
+    } else {
+        Ok(inferred)
+    }
+}
+
 /// Shared memory requires `atomics` and `bulk-memory`.
 fn validate_shared_memory_features(
     layout_inputs: &[WasmObjectLayoutInput<'_>],
@@ -1768,15 +1860,21 @@ fn wasm_data_segment_encoded_size(kind: &DataKind<'_>, data_len: usize) -> Resul
     }
 }
 
-/// Byte length of the offset `expr` we emit (`i32.const` + SLEB + `end`).
-fn output_i32_const_init_expr_size(offset: u32) -> u32 {
-    1 + sleb128_size(i64::from(offset)) as u32 + 1
+/// Byte length of the offset `expr` we emit (`i32.const`/`i64.const` + SLEB + `end`).
+fn output_const_init_expr_size(offset: u64, is_64: bool) -> Result<u32> {
+    let value = if is_64 {
+        offset as i64
+    } else {
+        i64::from(i32::try_from(offset).context("Wasm memory offset out of i32 range")?)
+    };
+    Ok(1 + sleb128_size(value) as u32 + 1)
 }
 
 fn output_data_segment_encoded_size(
     data_len: usize,
-    output_memory_offset: u32,
+    output_memory_offset: u64,
     output_memory_index: u32,
+    is_64: bool,
     passive: bool,
 ) -> Result<u32> {
     let data_len = u32::try_from(data_len).context("Wasm data segment too large")?;
@@ -1786,7 +1884,7 @@ fn output_data_segment_encoded_size(
             .checked_add(1)
             .context("Wasm data segment size overflow");
     }
-    let init_len = output_i32_const_init_expr_size(output_memory_offset);
+    let init_len = output_const_init_expr_size(output_memory_offset, is_64)?;
     let header = if output_memory_index == 0 {
         1
     } else {
@@ -1830,23 +1928,35 @@ fn classify_data_reloc_ranges(
     out
 }
 
+fn checked_align_up(align: Alignment, value: u64, what: &str) -> Result<u64> {
+    value
+        .checked_next_multiple_of(align.value())
+        .with_context(|| format!("{what} alignment overflow"))
+}
+
 /// Align `data_end` to [`STACK_ALIGNMENT`], then add the stack size.
-fn stack_high_after_data(data_end: u32, stack_size: u32) -> Result<u32> {
-    let stack_base = u32::try_from(crate::alignment::STACK_ALIGNMENT.align_up(u64::from(data_end)))
-        .context("Wasm stack base overflow")?;
+fn stack_high_after_data(data_end: u64, stack_size: u64) -> Result<u64> {
+    let stack_base = checked_align_up(
+        crate::alignment::STACK_ALIGNMENT,
+        data_end,
+        "Wasm stack base",
+    )?;
     stack_base
         .checked_add(stack_size)
         .context("Wasm stack pointer overflow")
 }
 
 /// Align the end of static data for `__heap_base`.
-fn heap_base_after_data(data_end: u32) -> Result<u32> {
-    u32::try_from(crate::alignment::STACK_ALIGNMENT.align_up(u64::from(data_end)))
-        .context("Wasm heap base overflow")
+fn heap_base_after_data(data_end: u64) -> Result<u64> {
+    checked_align_up(
+        crate::alignment::STACK_ALIGNMENT,
+        data_end,
+        "Wasm heap base",
+    )
 }
 
 /// Initial `__stack_pointer` value for the chosen stack layout.
-fn stack_pointer_init(data_end: u32, stack_size: u32, stack_first: bool) -> Result<u32> {
+fn stack_pointer_init(data_end: u64, stack_size: u64, stack_first: bool) -> Result<u64> {
     ensure_stack_size_aligned(stack_size)?;
     if stack_first {
         Ok(stack_size)
@@ -1855,7 +1965,7 @@ fn stack_pointer_init(data_end: u32, stack_size: u32, stack_first: bool) -> Resu
     }
 }
 
-fn heap_base_address(data_end: u32, stack_size: u32, stack_first: bool) -> Result<u32> {
+fn heap_base_address(data_end: u64, stack_size: u64, stack_first: bool) -> Result<u64> {
     if stack_first {
         heap_base_after_data(data_end)
     } else {
@@ -1863,10 +1973,10 @@ fn heap_base_address(data_end: u32, stack_size: u32, stack_first: bool) -> Resul
     }
 }
 
-fn ensure_stack_size_aligned(stack_size: u32) -> Result {
+fn ensure_stack_size_aligned(stack_size: u64) -> Result {
     let align = crate::alignment::STACK_ALIGNMENT.value();
     ensure!(
-        u64::from(stack_size).is_multiple_of(align),
+        stack_size.is_multiple_of(align),
         "stack size must be {align}-byte aligned"
     );
     Ok(())
@@ -1932,7 +2042,7 @@ fn max_tls_alignment(inputs: &[WasmObjectLayoutInput<'_>]) -> Alignment {
         .unwrap_or(crate::alignment::MIN)
 }
 
-fn tls_reloc_value(addr: WasmDataAddress, tls_base: u32, addend: i64) -> Result<u32> {
+fn tls_reloc_value(addr: WasmDataAddress, tls_base: u64, addend: i64, is_64: bool) -> Result<u64> {
     let offset = match addr {
         WasmDataAddress::Missing => return Ok(0),
         WasmDataAddress::TlsOffset(offset) => offset,
@@ -1941,20 +2051,24 @@ fn tls_reloc_value(addr: WasmDataAddress, tls_base: u32, addend: i64) -> Result<
         })?,
         WasmDataAddress::Passive => bail!("{PASSIVE_DATA_RELOC_ERROR}"),
     };
-    let value = i64::from(offset)
-        .checked_add(addend)
-        .context("Wasm TLS relocation value overflow")?;
-    let value = i32::try_from(value).context("Wasm TLS relocation value out of range")?;
-    Ok(value as u32)
+    let value = i128::from(offset) + i128::from(addend);
+    if is_64 {
+        let value = i64::try_from(value).context("Wasm TLS relocation value out of range")?;
+        Ok(value as u64)
+    } else {
+        let value = i32::try_from(value).context("Wasm TLS relocation value out of range")?;
+        Ok(u64::from(value as u32))
+    }
 }
 
 fn layout_object_data<'data>(
     input: &WasmObjectLayoutInput<'data>,
     index_map: &WasmObjectIndexMap,
-    memory_cursor: &mut u32,
+    memory_cursor: &mut u64,
     want_tls: bool,
     shared_passive_init: bool,
-    mut tls_cursor: Option<&mut u32>,
+    is_64: bool,
+    mut tls_cursor: Option<&mut u64>,
 ) -> Result<Vec<WasmDataSegmentLayout<'data>>> {
     let segment_reloc_ranges =
         classify_data_reloc_ranges(&input.data_segments, &input.data_relocations);
@@ -1970,12 +2084,11 @@ fn layout_object_data<'data>(
                     *tls_cursor
                 } else {
                     let align = data_segment_alignment(input, original_index);
-                    *tls_cursor = u32::try_from(align.align_up(u64::from(*tls_cursor)))
-                        .context("Wasm TLS alignment overflow")?;
+                    *tls_cursor = checked_align_up(align, *tls_cursor, "Wasm TLS offset")?;
                     let output_memory_offset = *tls_cursor;
                     *tls_cursor = tls_cursor
                         .checked_add(
-                            u32::try_from(segment.data.len())
+                            u64::try_from(segment.data.len())
                                 .context("Wasm TLS segment too large")?,
                         )
                         .context("Wasm TLS size overflow")?;
@@ -1990,12 +2103,12 @@ fn layout_object_data<'data>(
                             remap_wasm_index(&index_map.memory_indices, memory_index, "memory")?;
                         // Linking `SegmentInfo.alignment` is a power-of-two exponent.
                         let align = data_segment_alignment(input, original_index);
-                        *memory_cursor = u32::try_from(align.align_up(u64::from(*memory_cursor)))
-                            .context("Wasm data segment alignment overflow")?;
+                        *memory_cursor =
+                            checked_align_up(align, *memory_cursor, "Wasm output memory offset")?;
                         let output_memory_offset = *memory_cursor;
                         *memory_cursor = memory_cursor
                             .checked_add(
-                                u32::try_from(segment.data.len())
+                                u64::try_from(segment.data.len())
                                     .context("Wasm data segment too large")?,
                             )
                             .context("Wasm output memory offset overflow")?;
@@ -2014,6 +2127,7 @@ fn layout_object_data<'data>(
             segment.data.len(),
             output_memory_offset,
             output_memory_index,
+            is_64,
             passive,
         )?;
         let (reloc_range, payload_start) = segment_reloc_ranges
@@ -2325,11 +2439,11 @@ impl WasmObjectIndexMap {
         reloc: &WasmRelocation,
         symbols: &[WasmSymbol],
         function_table_slots: &[u32],
-        memory_base: u32,
-        tls_base: u32,
-    ) -> Result<u32> {
+        memory_base: u64,
+        tls_base: u64,
+    ) -> Result<u64> {
         if reloc.ty == RelocationType::TypeIndexLeb {
-            return remap_wasm_index(&self.type_indices, reloc.index, "type");
+            return remap_wasm_index(&self.type_indices, reloc.index, "type").map(u64::from);
         }
 
         let sym = symbols
@@ -2343,16 +2457,18 @@ impl WasmObjectIndexMap {
                     "R_WASM_FUNCTION_INDEX_* references non-function symbol"
                 );
                 self.output_function_index(reloc.index as usize, sym)
+                    .map(u64::from)
             }
             RelocationType::GlobalIndexLeb | RelocationType::GlobalIndexI32 => match sym.kind {
                 WasmSymbolKind::Global => {
-                    remap_wasm_index(&self.global_indices, sym.index, "global")
+                    remap_wasm_index(&self.global_indices, sym.index, "global").map(u64::from)
                 }
                 WasmSymbolKind::Data => self
                     .got_mem_globals
                     .get(reloc.index as usize)
                     .copied()
                     .flatten()
+                    .map(u64::from)
                     .with_context(|| {
                         format!(
                             "missing GOT.mem global for data symbol index {}",
@@ -2364,6 +2480,7 @@ impl WasmObjectIndexMap {
                     .get(reloc.index as usize)
                     .copied()
                     .flatten()
+                    .map(u64::from)
                     .with_context(|| {
                         format!(
                             "missing GOT.func global for function symbol index {}",
@@ -2379,13 +2496,18 @@ impl WasmObjectIndexMap {
                     sym.kind == WasmSymbolKind::Table,
                     "R_WASM_TABLE_NUMBER_LEB references non-table symbol"
                 );
-                remap_wasm_index(&self.table_indices, sym.index, "table")
+                remap_wasm_index(&self.table_indices, sym.index, "table").map(u64::from)
             }
             RelocationType::MemoryAddrLeb
             | RelocationType::MemoryAddrSleb
             | RelocationType::MemoryAddrI32
             | RelocationType::MemoryAddrRelSleb
-            | RelocationType::MemoryAddrTlsSleb => {
+            | RelocationType::MemoryAddrTlsSleb
+            | RelocationType::MemoryAddrLeb64
+            | RelocationType::MemoryAddrSleb64
+            | RelocationType::MemoryAddrI64
+            | RelocationType::MemoryAddrRelSleb64
+            | RelocationType::MemoryAddrTlsSleb64 => {
                 ensure!(
                     sym.kind == WasmSymbolKind::Data,
                     "R_WASM_MEMORY_ADDR_* references non-data symbol"
@@ -2397,22 +2519,42 @@ impl WasmObjectIndexMap {
                     .with_context(|| {
                         format!("data address for symbol index {} out of range", reloc.index)
                     })?;
-                if reloc.ty == RelocationType::MemoryAddrTlsSleb {
-                    tls_reloc_value(addr, tls_base, reloc.addend)
-                } else if reloc.ty == RelocationType::MemoryAddrRelSleb {
-                    let addr = memory_address_base(addr)?;
+                if matches!(
+                    reloc.ty,
+                    RelocationType::MemoryAddrTlsSleb | RelocationType::MemoryAddrTlsSleb64
+                ) {
+                    tls_reloc_value(
+                        addr,
+                        tls_base,
+                        reloc.addend,
+                        reloc.ty == RelocationType::MemoryAddrTlsSleb64,
+                    )
+                } else if matches!(
+                    reloc.ty,
+                    RelocationType::MemoryAddrRelSleb | RelocationType::MemoryAddrRelSleb64
+                ) {
+                    let addr = memory_address_base(addr)?.unwrap_or(0);
                     let relative =
-                        i64::from(addr.unwrap_or(0)) - i64::from(memory_base) + reloc.addend;
-                    let relative =
-                        i32::try_from(relative).context("Wasm REL_SLEB relocation out of range")?;
-                    Ok(relative as u32)
+                        i128::from(addr) - i128::from(memory_base) + i128::from(reloc.addend);
+                    if reloc.ty == RelocationType::MemoryAddrRelSleb64 {
+                        let relative = i64::try_from(relative)
+                            .context("Wasm REL_SLEB64 relocation out of range")?;
+                        Ok(relative as u64)
+                    } else {
+                        let relative = i32::try_from(relative)
+                            .context("Wasm REL_SLEB relocation out of range")?;
+                        Ok(u64::from(relative as u32))
+                    }
                 } else {
                     Ok(memory_address_base(addr)?.unwrap_or(0))
                 }
             }
             RelocationType::TableIndexSleb
             | RelocationType::TableIndexI32
-            | RelocationType::TableIndexRelSleb => {
+            | RelocationType::TableIndexRelSleb
+            | RelocationType::TableIndexSleb64
+            | RelocationType::TableIndexI64
+            | RelocationType::TableIndexRelSleb64 => {
                 ensure!(
                     sym.kind == WasmSymbolKind::Func,
                     "R_WASM_TABLE_INDEX_* references non-function symbol"
@@ -2426,16 +2568,23 @@ impl WasmObjectIndexMap {
                     slot != u32::MAX,
                     "function {func_out} has no indirect table slot"
                 );
-                if reloc.ty == RelocationType::TableIndexRelSleb {
+                if matches!(
+                    reloc.ty,
+                    RelocationType::TableIndexRelSleb | RelocationType::TableIndexRelSleb64
+                ) {
                     if slot == 0 {
                         return Ok(0);
                     }
-                    let relative = slot
-                        .checked_sub(DEFAULT_TABLE_BASE)
-                        .context("Wasm TABLE_INDEX_REL_SLEB relocation out of range")?;
-                    Ok(relative)
+                    let relative = i64::from(slot) - DEFAULT_TABLE_BASE as i64;
+                    if reloc.ty == RelocationType::TableIndexRelSleb64 {
+                        Ok(relative as u64)
+                    } else {
+                        let relative = i32::try_from(relative)
+                            .context("Wasm TABLE_INDEX_REL_SLEB relocation out of range")?;
+                        Ok(u64::from(relative as u32))
+                    }
                 } else {
-                    Ok(slot)
+                    Ok(u64::from(slot))
                 }
             }
             RelocationType::EventIndexLeb => {
@@ -2846,6 +2995,7 @@ struct WasmObjectLayoutInput<'data> {
     target_features: &'data [WasmTargetFeature<'data>],
     symbol_id_range: crate::symbol_db::SymbolIdRange,
     file_id: crate::input_data::FileId,
+    is_64: Option<bool>,
     defined_function_live_ordinal: Vec<u32>,
     defined_global_live_ordinal: Vec<u32>,
     debug_sections: Vec<DebugSectionInput<'data>>,
@@ -3080,6 +3230,8 @@ impl<'data> WasmObjectLayoutInput<'data> {
                 )
             };
 
+        let is_64 = detect_object_is_64(file, &memory_imports, &memories, &table_imports)?;
+
         let mut exports = Vec::new();
         if let Some(export_section) = file.export_section_reader()? {
             for export in export_section {
@@ -3117,6 +3269,7 @@ impl<'data> WasmObjectLayoutInput<'data> {
             target_features: file.target_features.as_slice(),
             symbol_id_range,
             file_id,
+            is_64,
             defined_function_live_ordinal,
             defined_global_live_ordinal,
             debug_sections: file.debug_sections().collect(),
@@ -3935,8 +4088,8 @@ struct LinkerDefinedIndices {
     data_address_globals: Vec<(WasmLinkerSymbol, u32)>,
     // Linker symbols named by `--export` / `--export-if-defined`.
     requested_exports: Vec<WasmLinkerSymbol>,
-    // `i32.const` for `__memory_base` when `memory_base_global` is set.
-    memory_base_init: u32,
+    // Pointer-sized const for `__memory_base` when `memory_base_global` is set.
+    memory_base_init: u64,
 }
 
 /// Where a GOT.mem slot's final linear-memory address comes from.
@@ -4355,7 +4508,7 @@ fn scan_object_layout_relocations(
             )?;
         }
         match reloc.ty {
-            RelocationType::MemoryAddrRelSleb => {
+            RelocationType::MemoryAddrRelSleb | RelocationType::MemoryAddrRelSleb64 => {
                 needs_memory_base = true;
             }
             RelocationType::TableNumberLeb => {
@@ -4363,8 +4516,14 @@ fn scan_object_layout_relocations(
             }
             RelocationType::TableIndexSleb
             | RelocationType::TableIndexI32
-            | RelocationType::TableIndexRelSleb => {
-                if reloc.ty == RelocationType::TableIndexRelSleb {
+            | RelocationType::TableIndexRelSleb
+            | RelocationType::TableIndexSleb64
+            | RelocationType::TableIndexI64
+            | RelocationType::TableIndexRelSleb64 => {
+                if matches!(
+                    reloc.ty,
+                    RelocationType::TableIndexRelSleb | RelocationType::TableIndexRelSleb64
+                ) {
                     needs_table_base = true;
                 }
                 needs_table = true;
@@ -4708,10 +4867,10 @@ fn fill_got_mem_inits(
     layout: &mut WasmLayout<'_>,
     indices: &LinkerDefinedIndices,
     got_mem: &GotMem,
-    data_start: u32,
-    data_end: u32,
-    stack_size: u32,
-    heap_end: Option<u32>,
+    data_start: u64,
+    data_end: u64,
+    stack_size: u64,
+    heap_end: Option<u64>,
     stack_first: bool,
 ) -> Result {
     let Some(got_base) = indices.got_mem_global_base else {
@@ -4748,12 +4907,13 @@ fn fill_got_mem_inits(
         // Shared-memory TLS has no single address. `__wasm_init_tls` writes this mutable slot.
         if matches!(addr, WasmDataAddress::TlsOffset(_)) {
             global.ty.mutable = true;
-            global.init_expr_body = Cow::Borrowed(ZERO_I32_INIT_EXPR);
+            global.init_expr_body = Cow::Owned(encode_pointer_const(0, layout.is_64)?);
             continue;
         }
-        global.init_expr_body = Cow::Owned(encode_i32_const_u32(
+        global.init_expr_body = Cow::Owned(encode_pointer_const(
             memory_address_base(addr)?.unwrap_or(0),
-        ));
+            layout.is_64,
+        )?);
     }
     Ok(())
 }
@@ -4761,10 +4921,10 @@ fn fill_got_mem_inits(
 fn fill_exported_data_global_inits(
     layout: &mut WasmLayout<'_>,
     indices: &LinkerDefinedIndices,
-    data_start: u32,
-    data_end: u32,
-    stack_size: u32,
-    heap_end: Option<u32>,
+    data_start: u64,
+    data_end: u64,
+    stack_size: u64,
+    heap_end: Option<u64>,
     stack_first: bool,
 ) -> Result {
     for &(known, global_index) in &indices.data_address_globals {
@@ -4781,7 +4941,7 @@ fn fill_exported_data_global_inits(
             .globals
             .get_mut(defined_slot)
             .with_context(|| format!("exported data global slot {defined_slot} out of range"))?;
-        global.init_expr_body = Cow::Owned(encode_i32_const_u32(addr));
+        global.init_expr_body = Cow::Owned(encode_pointer_const(addr, layout.is_64)?);
     }
     Ok(())
 }
@@ -4830,8 +4990,7 @@ fn fill_got_func_inits(
             .globals
             .get_mut(global_slot)
             .with_context(|| format!("GOT.func global slot {global_slot} out of range"))?;
-        let table_i32 = i32::try_from(slot).context("GOT.func table index out of i32 range")?;
-        global.init_expr_body = Cow::Owned(encode_i32_const_body(table_i32));
+        global.init_expr_body = Cow::Owned(encode_pointer_const(u64::from(slot), layout.is_64)?);
     }
     Ok(())
 }
@@ -5049,9 +5208,28 @@ fn encode_i32_const_body(value: i32) -> Vec<u8> {
     bytes
 }
 
-/// Encode a linear-memory address as Wasm `i32.const`.
-fn encode_i32_const_u32(value: u32) -> Vec<u8> {
-    encode_i32_const_body(value as i32)
+fn encode_i64_const_body(value: i64) -> Vec<u8> {
+    let mut bytes = vec![0x42];
+    leb128::write::signed(&mut bytes, value).unwrap();
+    bytes
+}
+
+/// Encode a linear-memory or table address as `i32.const` or `i64.const` depending on the target.
+fn encode_pointer_const(value: u64, is_64: bool) -> Result<Vec<u8>> {
+    if is_64 {
+        Ok(encode_i64_const_body(value as i64))
+    } else {
+        let value = u32::try_from(value).context("Wasm 32-bit address out of range")?;
+        Ok(encode_i32_const_body(value as i32))
+    }
+}
+
+fn pointer_val_type(is_64: bool) -> wasmparser::ValType {
+    if is_64 {
+        wasmparser::ValType::I64
+    } else {
+        wasmparser::ValType::I32
+    }
 }
 
 #[derive(Default)]
@@ -5082,6 +5260,7 @@ fn merge_live_output_types(
     layout_inputs: &[WasmObjectLayoutInput<'_>],
     resolutions: &[ObjectImportResolutions],
     indices: &LinkerDefinedIndices,
+    is_64: bool,
 ) -> Result<MergedOutputTypes> {
     timing_phase!("Merge live Wasm types");
 
@@ -5103,7 +5282,7 @@ fn merge_live_output_types(
         merger.add(&FuncType::new([], []))?;
     }
     if indices.init_tls_func.is_some() {
-        merger.add(&FuncType::new([wasmparser::ValType::I32], []))?;
+        merger.add(&FuncType::new([pointer_val_type(is_64)], []))?;
     }
     if indices.init_memory_func.is_some() {
         merger.add(&FuncType::new([], []))?;
@@ -5366,14 +5545,15 @@ fn collect_sorted_init_function_calls(
         .collect())
 }
 
-fn push_i32_global<'data>(
+fn push_pointer_global<'data>(
     dst: &mut Vec<OutputGlobal<'data>>,
+    is_64: bool,
     mutable: bool,
     init_expr_body: Cow<'data, [u8]>,
 ) {
     dst.push(OutputGlobal {
         ty: GlobalType {
-            content_type: wasmparser::ValType::I32,
+            content_type: pointer_val_type(is_64),
             mutable,
             shared: false,
         },
@@ -5385,58 +5565,70 @@ fn emit_reserved_linker_definitions(
     layout: &mut WasmLayout<'_>,
     indices: &LinkerDefinedIndices,
     call_ctors_body: Option<Vec<u8>>,
-    init_memory_flag: Option<u32>,
+    init_memory_flag: Option<u64>,
     tls_pointer_fixups: &[TlsPointerFixup],
     tls_got_fixups: &[TlsGotFixup],
 ) -> Result {
+    let is_64 = layout.is_64;
     let mut linker_globals = Vec::with_capacity(indices.num_defined_globals as usize);
     if indices.memory_base_global.is_some() {
-        push_i32_global(
+        push_pointer_global(
             &mut linker_globals,
+            is_64,
             false,
-            Cow::Owned(encode_i32_const_u32(indices.memory_base_init)),
+            Cow::Owned(encode_pointer_const(indices.memory_base_init, is_64)?),
         );
     }
     if indices.table_base_global.is_some() {
-        push_i32_global(
+        push_pointer_global(
             &mut linker_globals,
+            is_64,
             false,
-            Cow::Borrowed(DEFAULT_TABLE_BASE_INIT_EXPR),
+            Cow::Owned(encode_pointer_const(DEFAULT_TABLE_BASE, is_64)?),
         );
     }
     if indices.stack_pointer_global.is_some() {
-        push_i32_global(
+        push_pointer_global(
             &mut linker_globals,
+            is_64,
             true,
-            Cow::Borrowed(LINKER_MEMORY_BASE_INIT_EXPR),
+            Cow::Owned(encode_pointer_const(LINKER_MEMORY_BASE, is_64)?),
         );
     }
     if indices.tls_base_global.is_some() {
         if layout.shared_memory_tls {
-            push_i32_global(&mut linker_globals, true, Cow::Borrowed(ZERO_I32_INIT_EXPR));
-        } else {
-            push_i32_global(
+            push_pointer_global(
                 &mut linker_globals,
+                is_64,
+                true,
+                Cow::Owned(encode_pointer_const(0, is_64)?),
+            );
+        } else {
+            push_pointer_global(
+                &mut linker_globals,
+                is_64,
                 false,
-                Cow::Owned(encode_i32_const_u32(layout.tls_base)),
+                Cow::Owned(encode_pointer_const(layout.tls_base, is_64)?),
             );
         }
     }
     if indices.tls_size_global.is_some() {
-        push_i32_global(
+        push_pointer_global(
             &mut linker_globals,
+            is_64,
             false,
-            Cow::Owned(i32_const_for_u32(layout.tls_size)?),
+            Cow::Owned(encode_pointer_const(layout.tls_size, is_64)?),
         );
     }
     if indices.tls_align_global.is_some() {
-        push_i32_global(
+        push_pointer_global(
             &mut linker_globals,
+            is_64,
             false,
-            Cow::Owned(i32_const_for_u32(layout.tls_align)?),
+            Cow::Owned(encode_pointer_const(layout.tls_align, is_64)?),
         );
     }
-    // Immutable i32 placeholders, as wasm-ld does for static GOT.data.internal.*.
+    // Immutable pointer-sized placeholders, as wasm-ld does for static GOT.data.internal.*.
     // Exported data addresses, GOT.mem, GOT.func, and data symbols exported by
     // `--export` / `--export-dynamic` are filled once their addresses or table slots are known.
     let placeholder_globals = indices.data_address_globals.len()
@@ -5444,11 +5636,13 @@ fn emit_reserved_linker_definitions(
         + indices.got_func_count as usize
         + indices.dynamic_data_count as usize
         + indices.force_data_count as usize;
+    let zero_pointer_const = encode_pointer_const(0, is_64)?;
     for _ in 0..placeholder_globals {
-        push_i32_global(
+        push_pointer_global(
             &mut linker_globals,
+            is_64,
             false,
-            Cow::Borrowed(ZERO_I32_INIT_EXPR),
+            Cow::Owned(zero_pointer_const.clone()),
         );
     }
     if !linker_globals.is_empty() {
@@ -5474,7 +5668,7 @@ fn emit_reserved_linker_definitions(
                 let tls_base_global = indices
                     .tls_base_global
                     .context("shared-memory TLS is missing __tls_base")?;
-                let init_tls_ty = FuncType::new([wasmparser::ValType::I32], []);
+                let init_tls_ty = FuncType::new([pointer_val_type(is_64)], []);
                 type_indices.push(merged_type_index(&layout.output_types, &init_tls_ty)?);
                 bodies.push(owned_linker_function_body(encode_init_tls_body(
                     tls_base_global,
@@ -5482,6 +5676,7 @@ fn emit_reserved_linker_definitions(
                     &copies.tls,
                     tls_pointer_fixups,
                     tls_got_fixups,
+                    is_64,
                 )?));
             }
             if let Some(init_memory_func) = indices.init_memory_func {
@@ -5491,6 +5686,7 @@ fn emit_reserved_linker_definitions(
                 bodies.push(owned_linker_function_body(encode_init_memory_body(
                     flag,
                     &copies.shared,
+                    is_64,
                 )?));
                 layout.start_function = Some(init_memory_func);
             }
@@ -5522,19 +5718,17 @@ const WASM32_MAX_INITIAL_MEMORY_BYTES: u64 = WASM32_ADDRESS_SPACE_BYTES - wasm_p
 
 fn ensure_memory_covers(
     layout: &mut WasmLayout<'_>,
-    stack_size: u32,
+    stack_size: u64,
     stack_first: bool,
     initial_memory: Option<u64>,
     max_memory: Option<u64>,
     shared_memory: bool,
 ) -> Result<u64> {
     let page = wasm_page_size();
-    let mut bytes_needed = u64::from(layout.data_end.max(layout.memory_base));
+    let is_64 = layout.is_64;
+    let mut bytes_needed = layout.data_end.max(layout.memory_base);
     if !stack_first && stack_size > 0 {
-        bytes_needed = bytes_needed.max(u64::from(stack_high_after_data(
-            layout.data_end,
-            stack_size,
-        )?));
+        bytes_needed = bytes_needed.max(stack_high_after_data(layout.data_end, stack_size)?);
     }
 
     if let Some(requested) = initial_memory {
@@ -5542,10 +5736,13 @@ fn ensure_memory_covers(
             requested.is_multiple_of(page),
             "initial memory must be aligned to the page size ({page} bytes)"
         );
-        ensure!(
-            requested <= WASM32_MAX_INITIAL_MEMORY_BYTES,
-            "initial memory too large, cannot be greater than {WASM32_MAX_INITIAL_MEMORY_BYTES}"
-        );
+        if !is_64 {
+            ensure!(
+                requested <= WASM32_MAX_INITIAL_MEMORY_BYTES,
+                "initial memory too large, cannot be greater than \
+                 {WASM32_MAX_INITIAL_MEMORY_BYTES}"
+            );
+        }
         ensure!(
             bytes_needed <= requested,
             "initial memory too small, {bytes_needed} bytes needed"
@@ -5553,6 +5750,12 @@ fn ensure_memory_covers(
         bytes_needed = requested;
     }
 
+    for memory in &mut layout.memories {
+        ensure!(
+            memory.memory64 == is_64,
+            "Wasm memory type does not match the target architecture"
+        );
+    }
     if !layout.memories.is_empty() && bytes_needed > 0 {
         let pages_needed = bytes_needed.div_ceil(page).max(1);
         for memory in &mut layout.memories {
@@ -5561,19 +5764,22 @@ fn ensure_memory_covers(
     }
 
     let initial_pages = layout.memories.iter().map(|m| m.initial).max().unwrap_or(0);
-    let initial_bytes = initial_pages.saturating_mul(page);
+    let initial_bytes = u128::from(initial_pages) * u128::from(page);
 
     if let Some(requested) = max_memory {
         ensure!(
             requested.is_multiple_of(page),
             "maximum memory must be aligned to the page size ({page} bytes)"
         );
+        if !is_64 {
+            ensure!(
+                requested <= WASM32_ADDRESS_SPACE_BYTES,
+                "maximum memory too large, cannot be greater than \
+                 {WASM32_ADDRESS_SPACE_BYTES}"
+            );
+        }
         ensure!(
-            requested <= WASM32_ADDRESS_SPACE_BYTES,
-            "maximum memory too large, cannot be greater than {WASM32_ADDRESS_SPACE_BYTES}"
-        );
-        ensure!(
-            initial_bytes <= requested,
+            initial_bytes <= u128::from(requested),
             "maximum memory too small, {initial_bytes} bytes needed"
         );
         let max_pages = requested / page;
@@ -5595,8 +5801,9 @@ fn ensure_memory_covers(
 }
 
 /// `__heap_end` = end of initial linear memory (`memory.initial * page_size`).
-fn heap_end_from_initial_pages(initial_pages: u64) -> Result<u32> {
-    u32::try_from(initial_pages.saturating_mul(wasm_page_size()))
+fn heap_end_from_initial_pages(initial_pages: u64) -> Result<u64> {
+    initial_pages
+        .checked_mul(wasm_page_size())
         .context("Wasm initial memory size overflow")
 }
 
@@ -5604,7 +5811,7 @@ fn heap_end_from_initial_pages(initial_pages: u64) -> Result<u32> {
 fn fill_stack_pointer_init(
     layout: &mut WasmLayout<'_>,
     indices: &LinkerDefinedIndices,
-    stack_size: u32,
+    stack_size: u64,
     stack_first: bool,
 ) -> Result {
     let Some(defined_slot) = indices.stack_pointer_defined_slot else {
@@ -5616,22 +5823,17 @@ fn fill_stack_pointer_init(
         .get_mut(defined_slot as usize)
         .context("Wasm stack pointer global missing")?;
     ensure!(
-        global.ty.mutable && global.ty.content_type == wasmparser::ValType::I32,
+        global.ty.mutable && global.ty.content_type == pointer_val_type(layout.is_64),
         "Wasm stack pointer global has unexpected type"
     );
-    global.init_expr_body = Cow::Owned(encode_i32_const_u32(sp));
+    global.init_expr_body = Cow::Owned(encode_pointer_const(sp, layout.is_64)?);
     Ok(())
-}
-
-fn i32_const_for_u32(value: u32) -> Result<Vec<u8>> {
-    let value = i32::try_from(value).context("Wasm i32.const value out of range")?;
-    Ok(encode_i32_const_body(value))
 }
 
 struct PassiveSegmentCopy {
     segment_index: u32,
     // `memory.init` destination. Absolute for shared data, TLS-block-relative for templates.
-    offset: u32,
+    offset: u64,
     len: u32,
 }
 
@@ -5670,28 +5872,58 @@ fn passive_init_copies(
     Ok(PassiveInitCopies { tls, shared })
 }
 
-/// One `R_WASM_MEMORY_ADDR_I32` in a shared-memory TLS template whose target is a TLS symbol.
+/// One `R_WASM_MEMORY_ADDR_I32`/`I64` in a shared-memory TLS template whose target is a TLS symbol.
 struct TlsPointerFixup {
-    dest: u32,
-    offset: i32,
+    dest: u64,
+    offset: i64,
+    /// Width of the relocation slot (`true` for `I64`/8 bytes, `false` for `I32`/4 bytes).
+    is_64: bool,
 }
 
 /// One `sym@GOT@TLS` slot. The global is mutable and holds `__tls_base + offset` after init.
 struct TlsGotFixup {
     global: u32,
-    offset: i32,
+    offset: i64,
+}
+
+fn emit_pointer_const(
+    ins: &mut wasm_encoder::InstructionSink<'_>,
+    value: u64,
+    is_64: bool,
+) -> Result<()> {
+    if is_64 {
+        ins.i64_const(value as i64);
+    } else {
+        let value = u32::try_from(value).context("Wasm 32-bit address out of range")?;
+        ins.i32_const(value as i32);
+    }
+    Ok(())
+}
+
+fn emit_pointer_add(ins: &mut wasm_encoder::InstructionSink<'_>, is_64: bool) {
+    if is_64 {
+        ins.i64_add();
+    } else {
+        ins.i32_add();
+    }
 }
 
 fn encode_init_tls_body(
     tls_base_global: u32,
-    tls_size: u32,
+    tls_size: u64,
     copies: &[PassiveSegmentCopy],
     fixups: &[TlsPointerFixup],
     got_fixups: &[TlsGotFixup],
+    is_64: bool,
 ) -> Result<Vec<u8>> {
-    let memarg = wasm_encoder::MemArg {
+    let memarg_i32 = wasm_encoder::MemArg {
         offset: 0,
         align: 2,
+        memory_index: 0,
+    };
+    let memarg_i64 = wasm_encoder::MemArg {
+        offset: 0,
+        align: 3,
         memory_index: 0,
     };
     let mut func = wasm_encoder::Function::new([]);
@@ -5699,48 +5931,73 @@ fn encode_init_tls_body(
     ins.local_get(0);
     ins.global_set(tls_base_global);
     if tls_size > 0 {
-        let tls_size = i32::try_from(tls_size).context("Wasm TLS size out of range")?;
         ins.local_get(0);
         ins.i32_const(0);
-        ins.i32_const(tls_size);
+        emit_pointer_const(&mut ins, tls_size, is_64)?;
         ins.memory_fill(0);
     }
     for copy in copies {
         let len = i32::try_from(copy.len).context("Wasm data segment too large")?;
         ins.local_get(0);
         if copy.offset != 0 {
-            let offset =
-                i32::try_from(copy.offset).context("Wasm TLS template offset out of range")?;
-            ins.i32_const(offset);
-            ins.i32_add();
+            emit_pointer_const(&mut ins, copy.offset, is_64)?;
+            emit_pointer_add(&mut ins, is_64);
         }
         ins.i32_const(0);
         ins.i32_const(len);
         ins.memory_init(0, copy.segment_index);
     }
     // After the copy. `memory.init` would overwrite a store into the thread's block.
+    // The slot address uses the pointer width, but the stored value and store width must match
+    // the relocation's width.
     for fixup in fixups {
-        let dest = i32::try_from(fixup.dest).context("Wasm TLS relocation offset out of range")?;
-        ins.i32_const(dest);
+        emit_pointer_const(&mut ins, fixup.dest, is_64)?;
         ins.global_get(tls_base_global);
-        ins.i32_add();
+        emit_pointer_add(&mut ins, is_64);
         ins.global_get(tls_base_global);
-        ins.i32_const(fixup.offset);
-        ins.i32_add();
-        ins.i32_store(memarg);
+        if is_64 && !fixup.is_64 {
+            ins.i32_wrap_i64();
+        } else if !is_64 && fixup.is_64 {
+            ins.i64_extend_i32_u();
+        }
+        emit_signed_pointer_const(&mut ins, fixup.offset, fixup.is_64)?;
+        if fixup.is_64 {
+            ins.i64_add();
+            ins.i64_store(memarg_i64);
+        } else {
+            ins.i32_add();
+            ins.i32_store(memarg_i32);
+        }
     }
     for got in got_fixups {
         ins.global_get(tls_base_global);
-        ins.i32_const(got.offset);
-        ins.i32_add();
+        emit_signed_pointer_const(&mut ins, got.offset, is_64)?;
+        emit_pointer_add(&mut ins, is_64);
         ins.global_set(got.global);
     }
     ins.end();
     Ok(func.into_raw_body())
 }
 
-fn encode_init_memory_body(flag: u32, copies: &[PassiveSegmentCopy]) -> Result<Vec<u8>> {
-    let flag = i32::try_from(flag).context("Wasm init-memory flag out of range")?;
+fn emit_signed_pointer_const(
+    ins: &mut wasm_encoder::InstructionSink<'_>,
+    value: i64,
+    is_64: bool,
+) -> Result<()> {
+    if is_64 {
+        ins.i64_const(value);
+    } else {
+        let value = i32::try_from(value).context("Wasm TLS offset out of i32 range")?;
+        ins.i32_const(value);
+    }
+    Ok(())
+}
+
+fn encode_init_memory_body(
+    flag: u64,
+    copies: &[PassiveSegmentCopy],
+    is_64: bool,
+) -> Result<Vec<u8>> {
     let memarg = wasm_encoder::MemArg {
         offset: 0,
         align: 2,
@@ -5756,7 +6013,7 @@ fn encode_init_memory_body(flag: u32, copies: &[PassiveSegmentCopy]) -> Result<V
     ins.block(wasm_encoder::BlockType::Empty);
     ins.block(wasm_encoder::BlockType::Empty);
     ins.block(wasm_encoder::BlockType::Empty);
-    ins.i32_const(flag);
+    emit_pointer_const(&mut ins, flag, is_64)?;
     ins.i32_const(0);
     ins.i32_const(1);
     ins.i32_atomic_rmw_cmpxchg(memarg);
@@ -5764,18 +6021,17 @@ fn encode_init_memory_body(flag: u32, copies: &[PassiveSegmentCopy]) -> Result<V
     ins.end();
 
     for copy in copies {
-        let dest = i32::try_from(copy.offset).context("Wasm data address out of range")?;
         let len = i32::try_from(copy.len).context("Wasm data segment too large")?;
-        ins.i32_const(dest);
+        emit_pointer_const(&mut ins, copy.offset, is_64)?;
         ins.i32_const(0);
         ins.i32_const(len);
         ins.memory_init(0, copy.segment_index);
     }
 
-    ins.i32_const(flag);
+    emit_pointer_const(&mut ins, flag, is_64)?;
     ins.i32_const(2);
     ins.i32_atomic_store(memarg);
-    ins.i32_const(flag);
+    emit_pointer_const(&mut ins, flag, is_64)?;
     ins.i32_const(-1);
     ins.memory_atomic_notify(memarg);
     ins.drop();
@@ -5783,7 +6039,7 @@ fn encode_init_memory_body(flag: u32, copies: &[PassiveSegmentCopy]) -> Result<V
     ins.br(1);
     ins.end();
 
-    ins.i32_const(flag);
+    emit_pointer_const(&mut ins, flag, is_64)?;
     ins.i32_const(1);
     ins.i64_const(-1);
     ins.memory_atomic_wait32(memarg);
@@ -5797,7 +6053,11 @@ fn encode_init_memory_body(flag: u32, copies: &[PassiveSegmentCopy]) -> Result<V
     Ok(func.into_raw_body())
 }
 
-fn linker_output_memory_type(inputs: &[WasmObjectLayoutInput<'_>], shared: bool) -> MemoryType {
+fn linker_output_memory_type(
+    inputs: &[WasmObjectLayoutInput<'_>],
+    shared: bool,
+    is_64: bool,
+) -> MemoryType {
     let mut initial = 2u64;
     for input in inputs {
         for import in &input.memory_imports {
@@ -5808,7 +6068,7 @@ fn linker_output_memory_type(inputs: &[WasmObjectLayoutInput<'_>], shared: bool)
         }
     }
     MemoryType {
-        memory64: false,
+        memory64: is_64,
         shared,
         initial,
         maximum: None,
@@ -6121,8 +6381,8 @@ struct DynamicExport<'data> {
 struct DynamicExports<'data> {
     /// Functions and globals.
     direct: Vec<DynamicExport<'data>>,
-    /// Data symbols. Like wasm-ld, each is exported as an immutable i32 global holding its
-    /// address.
+    /// Data symbols. Like wasm-ld, each is exported as an immutable pointer-sized global holding
+    /// its address.
     data: Vec<DynamicExport<'data>>,
     /// Like wasm-ld, the mutable `__stack_pointer` is only exported with `mutable-globals`.
     stack_pointer: bool,
@@ -6259,7 +6519,7 @@ fn fill_data_export_global_inits(
             export.name
         );
         let value = if sym.raw_flags().contains(SymbolFlags::TLS) {
-            tls_reloc_value(addr, layout.tls_base, 0)?
+            tls_reloc_value(addr, layout.tls_base, 0, layout.is_64)?
         } else {
             memory_address_base(addr)?.unwrap_or(0)
         };
@@ -6268,7 +6528,7 @@ fn fill_data_export_global_inits(
             .globals
             .get_mut(global_slot)
             .with_context(|| format!("{what} global slot {global_slot} out of range"))?;
-        global.init_expr_body = Cow::Owned(encode_i32_const_u32(value));
+        global.init_expr_body = Cow::Owned(encode_pointer_const(value, layout.is_64)?);
     }
     Ok(())
 }
@@ -6350,6 +6610,7 @@ where
             })
             .collect::<Result<Vec<_>>>()?
     };
+    let is_64 = layout_is_64(&layout_inputs, symbol_db.args.is_64)?;
 
     if symbol_db.args.shared_memory {
         validate_shared_memory_features(&layout_inputs, symbol_db)?;
@@ -6380,7 +6641,7 @@ where
     )?;
     let got_mem = &reloc_scan.got_mem;
     let got_func = &reloc_scan.got_func;
-    let merged = merge_live_output_types(&layout_inputs, &import_resolutions, &indices)?;
+    let merged = merge_live_output_types(&layout_inputs, &import_resolutions, &indices, is_64)?;
     let index_bases = allocate_wasm_object_index_bases(&layout_inputs, &shared_imports, &indices)?;
     let object_index_maps = {
         timing_phase!("Build per-object Wasm index maps");
@@ -6422,14 +6683,21 @@ where
     if stack_size > 0 {
         ensure_stack_size_aligned(stack_size)?;
     }
+    if !is_64 {
+        ensure!(
+            u32::try_from(stack_size).is_ok(),
+            "-z stack-size is too large for Wasm32: {stack_size}"
+        );
+    }
     let mut layout = WasmLayout {
+        is_64,
         memory_base: if linker_memory || indices.memory_base_init == LINKER_MEMORY_BASE {
             LINKER_MEMORY_BASE
         } else {
             0
         },
         shared_memory_tls: indices.shared_memory_tls,
-        tls_align: u32::from(indices.shared_memory_tls),
+        tls_align: u64::from(indices.shared_memory_tls),
         check_features: symbol_db.args.check_features,
         ..WasmLayout::default()
     };
@@ -6523,15 +6791,15 @@ where
                     &mut memory_cursor,
                     false,
                     shared_memory,
+                    is_64,
                     None,
                 )?;
             }
             if layout_inputs.iter().any(input_has_tls_segments) {
                 if layout.shared_memory_tls {
-                    layout.tls_align = u32::try_from(max_tls_alignment(&layout_inputs).value())
-                        .context("Wasm TLS alignment overflow")?;
+                    layout.tls_align = max_tls_alignment(&layout_inputs).value();
                     layout.tls_base = 0;
-                    let mut tls_cursor = 0u32;
+                    let mut tls_cursor = 0u64;
                     for (obj_idx, input) in layout_inputs.iter().enumerate() {
                         let tls_segments = layout_object_data(
                             input,
@@ -6539,6 +6807,7 @@ where
                             &mut memory_cursor,
                             true,
                             false,
+                            is_64,
                             Some(&mut tls_cursor),
                         )?;
                         layout.object_data_layouts[obj_idx].extend(tls_segments);
@@ -6546,8 +6815,7 @@ where
                     layout.tls_size = tls_cursor;
                 } else {
                     let tls_align = max_tls_alignment(&layout_inputs);
-                    memory_cursor = u32::try_from(tls_align.align_up(u64::from(memory_cursor)))
-                        .context("Wasm TLS alignment overflow")?;
+                    memory_cursor = checked_align_up(tls_align, memory_cursor, "Wasm TLS base")?;
                     layout.tls_base = memory_cursor;
                     for (obj_idx, input) in layout_inputs.iter().enumerate() {
                         let tls_segments = layout_object_data(
@@ -6556,6 +6824,7 @@ where
                             &mut memory_cursor,
                             true,
                             false,
+                            is_64,
                             None,
                         )?;
                         layout.object_data_layouts[obj_idx].extend(tls_segments);
@@ -6600,7 +6869,8 @@ where
     {
         timing_phase!("Wasm linker-defined symbols and data addresses");
         let init_memory_flag = if indices.init_memory_func.is_some() {
-            memory_cursor = u32::try_from(u64::from(memory_cursor).next_multiple_of(4))
+            memory_cursor = memory_cursor
+                .checked_next_multiple_of(4)
                 .context("Wasm init-memory flag alignment overflow")?;
             let flag = memory_cursor;
             memory_cursor = memory_cursor
@@ -6613,9 +6883,11 @@ where
 
         // wasm-ld always defines a linear memory for executables.
         if layout.memories.is_empty() {
-            layout
-                .memories
-                .push(linker_output_memory_type(&layout_inputs, shared_memory));
+            layout.memories.push(linker_output_memory_type(
+                &layout_inputs,
+                shared_memory,
+                is_64,
+            ));
         }
 
         // Input objects may export their own memory. We publish at most one, under our own name,
@@ -6920,6 +7192,10 @@ fn finalize_indirect_function_table(
                 "only funcref table imports are supported (got {:?})",
                 imp.element_type
             );
+            ensure!(
+                imp.table64 == layout.is_64,
+                "Wasm table64 type does not match the target architecture"
+            );
         }
     }
 
@@ -6928,7 +7204,7 @@ fn finalize_indirect_function_table(
         initial,
         maximum: Some(initial),
         shared: false,
-        table64: false,
+        table64: layout.is_64,
     }];
     layout.element_functions = element_functions;
     layout.function_table_slots = slots_by_func;
@@ -6944,6 +7220,26 @@ fn is_memory_addr_relocation(ty: RelocationType) -> bool {
             | RelocationType::MemoryAddrI32
             | RelocationType::MemoryAddrRelSleb
             | RelocationType::MemoryAddrTlsSleb
+            | RelocationType::MemoryAddrLeb64
+            | RelocationType::MemoryAddrSleb64
+            | RelocationType::MemoryAddrI64
+            | RelocationType::MemoryAddrRelSleb64
+            | RelocationType::MemoryAddrTlsSleb64
+    )
+}
+
+pub(crate) fn reloc_is_64(ty: RelocationType) -> bool {
+    matches!(
+        ty,
+        RelocationType::MemoryAddrLeb64
+            | RelocationType::MemoryAddrSleb64
+            | RelocationType::MemoryAddrI64
+            | RelocationType::MemoryAddrRelSleb64
+            | RelocationType::MemoryAddrTlsSleb64
+            | RelocationType::TableIndexSleb64
+            | RelocationType::TableIndexI64
+            | RelocationType::TableIndexRelSleb64
+            | RelocationType::FunctionOffsetI64
     )
 }
 
@@ -6955,6 +7251,9 @@ fn is_supported_data_relocation(ty: RelocationType) -> bool {
                 | RelocationType::FunctionIndexLeb
                 | RelocationType::TableIndexI32
                 | RelocationType::TableIndexSleb
+                | RelocationType::TableIndexI64
+                | RelocationType::TableIndexSleb64
+                | RelocationType::TableIndexRelSleb64
                 | RelocationType::TableNumberLeb
                 | RelocationType::GlobalIndexI32
                 | RelocationType::GlobalIndexLeb
@@ -6973,11 +7272,11 @@ pub(crate) enum WasmDataAddress {
     /// Segment was GC'd, or the symbol has no placement. Memory relocations write 0.
     #[default]
     Missing,
-    Placed(u32),
+    Placed(u64),
     /// Segment is in the output but has no linear address.
     Passive,
     /// Offset from the start of the shared-memory TLS block.
-    TlsOffset(u32),
+    TlsOffset(u64),
 }
 
 const PASSIVE_DATA_RELOC_ERROR: &str =
@@ -6986,9 +7285,9 @@ const PASSIVE_DATA_RELOC_ERROR: &str =
 const SHARED_TLS_RELOC_ERROR: &str =
     "relocation to a shared-memory TLS symbol is not supported yet";
 
-const SHARED_TLS_TEMPLATE_RELOC_ERROR: &str = "only R_WASM_MEMORY_ADDR_I32 relocations to a TLS symbol are supported in a shared-memory TLS template";
+const SHARED_TLS_TEMPLATE_RELOC_ERROR: &str = "only R_WASM_MEMORY_ADDR_I32/I64 relocations to a TLS symbol are supported in a shared-memory TLS template";
 
-fn memory_address_base(addr: WasmDataAddress) -> Result<Option<u32>> {
+fn memory_address_base(addr: WasmDataAddress) -> Result<Option<u64>> {
     match addr {
         WasmDataAddress::Placed(value) => Ok(Some(value)),
         WasmDataAddress::Missing => Ok(None),
@@ -7000,20 +7299,29 @@ fn memory_address_base(addr: WasmDataAddress) -> Result<Option<u32>> {
 pub(crate) fn deferred_tls_template_pointer(
     index_map: &WasmObjectIndexMap,
     reloc: &WasmRelocation,
-) -> Result<Option<i32>> {
+) -> Result<Option<i64>> {
     let Some(addr) = index_map.data_addresses.get(reloc.index as usize).copied() else {
         return Ok(None);
     };
     if !matches!(addr, WasmDataAddress::TlsOffset(_)) {
         return Ok(None);
     }
-    if reloc.ty != RelocationType::MemoryAddrI32 {
+    if !matches!(
+        reloc.ty,
+        RelocationType::MemoryAddrI32 | RelocationType::MemoryAddrI64
+    ) {
         if is_memory_addr_relocation(reloc.ty) {
             bail!("{SHARED_TLS_TEMPLATE_RELOC_ERROR}");
         }
         return Ok(None);
     }
-    Ok(Some(tls_reloc_value(addr, 0, reloc.addend)? as i32))
+    let is_64 = reloc.ty == RelocationType::MemoryAddrI64;
+    let value = tls_reloc_value(addr, 0, reloc.addend, is_64)?;
+    Ok(Some(if is_64 {
+        value as i64
+    } else {
+        i64::from(value as u32 as i32)
+    }))
 }
 
 fn collect_tls_pointer_fixups(layout: &WasmLayout<'_>) -> Result<Vec<TlsPointerFixup>> {
@@ -7043,9 +7351,13 @@ fn collect_tls_pointer_fixups(layout: &WasmLayout<'_>) -> Result<Vec<TlsPointerF
                     .context("Wasm TLS relocation offset is before the segment payload")?;
                 let dest = segment
                     .output_memory_offset
-                    .checked_add(at)
+                    .checked_add(u64::from(at))
                     .context("Wasm TLS relocation offset overflow")?;
-                fixups.push(TlsPointerFixup { dest, offset });
+                fixups.push(TlsPointerFixup {
+                    dest,
+                    offset,
+                    is_64: reloc.ty == RelocationType::MemoryAddrI64,
+                });
             }
         }
     }
@@ -7077,9 +7389,14 @@ fn collect_tls_got_fixups(
         let global = got_base
             .checked_add(u32::try_from(i).context("Wasm GOT.mem index out of range")?)
             .context("Wasm global index overflow")?;
+        let value = tls_reloc_value(addr, 0, 0, layout.is_64)?;
         fixups.push(TlsGotFixup {
             global,
-            offset: tls_reloc_value(addr, 0, 0)? as i32,
+            offset: if layout.is_64 {
+                value as i64
+            } else {
+                i64::from(value as u32 as i32)
+            },
         });
     }
     Ok(fixups)
@@ -7088,10 +7405,10 @@ fn collect_tls_got_fixups(
 #[derive(Clone, Copy)]
 enum SegmentPlace {
     Absent,
-    Active(u32),
+    Active(u64),
     Passive,
     // Offset from the start of the shared-memory TLS block.
-    Tls(u32),
+    Tls(u64),
 }
 
 fn data_segment_places(object_data_layout: &[WasmDataSegmentLayout<'_>]) -> Vec<SegmentPlace> {
@@ -7129,12 +7446,12 @@ fn try_data_symbol_memory_address(
         SegmentPlace::Passive => Ok(WasmDataAddress::Passive),
         SegmentPlace::Tls(segment_base) => Ok(WasmDataAddress::TlsOffset(
             segment_base
-                .checked_add(sym.offset)
+                .checked_add(u64::from(sym.offset))
                 .context("Wasm TLS symbol offset overflow")?,
         )),
         SegmentPlace::Active(segment_base) => Ok(WasmDataAddress::Placed(
             segment_base
-                .checked_add(sym.offset)
+                .checked_add(u64::from(sym.offset))
                 .context("Wasm data symbol address overflow")?,
         )),
     }
@@ -7228,17 +7545,17 @@ impl WasmLinkerSymbol {
     /// Data-symbol address after memory layout. `None` for non-data variants or absent memory.
     fn data_address(
         self,
-        data_start: u32,
-        data_end: u32,
-        stack_size: u32,
-        heap_end: Option<u32>,
+        data_start: u64,
+        data_end: u64,
+        stack_size: u64,
+        heap_end: Option<u64>,
         stack_first: bool,
-    ) -> Result<Option<u32>> {
+    ) -> Result<Option<u64>> {
         Ok(match self {
             Self::DataEnd => Some(data_end),
             Self::GlobalBase | Self::DsoHandle => Some(data_start),
             Self::HeapBase => Some(heap_base_address(data_end, stack_size, stack_first)?),
-            Self::WasmFirstPageEnd => Some(u32::try_from(wasm_page_size())?),
+            Self::WasmFirstPageEnd => Some(wasm_page_size()),
             Self::HeapEnd => heap_end,
             Self::MemoryBase
             | Self::TableBase
@@ -7259,10 +7576,10 @@ fn compute_data_addresses(
     layout_inputs: &[WasmObjectLayoutInput<'_>],
     symbol_db: &SymbolDb<'_, Wasm>,
     file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
-    data_start: u32,
-    data_end: u32,
-    stack_size: u32,
-    heap_end: Option<u32>,
+    data_start: u64,
+    data_end: u64,
+    stack_size: u64,
+    heap_end: Option<u64>,
     stack_first: bool,
 ) -> Result {
     let segment_places_by_object: Vec<Vec<SegmentPlace>> = object_data_layouts
@@ -8039,6 +8356,7 @@ fn parse_wasm_module<'data>(input: &'data [u8]) -> Result<File<'data>> {
     let mut init_funcs: Vec<WasmInitFunc> = Vec::new();
     let mut reloc_sections: Vec<WasmRelocSection> = Vec::new();
     let mut target_features: Vec<WasmTargetFeature<'data>> = Vec::new();
+    let mut target_arch: Option<&'data str> = None;
     let mut standard_section_index = [None; STANDARD_SECTION_LOOKUP_LEN];
 
     for payload in Parser::new(0).parse_all(input) {
@@ -8063,6 +8381,7 @@ fn parse_wasm_module<'data>(input: &'data [u8]) -> Result<File<'data>> {
                         &mut symbols,
                         &mut segment_infos,
                         &mut init_funcs,
+                        &mut target_arch,
                     )?;
                 }
             } else if section_name.starts_with(RELOC_SECTION_PREFIX) {
@@ -8117,6 +8436,7 @@ fn parse_wasm_module<'data>(input: &'data [u8]) -> Result<File<'data>> {
         init_funcs,
         reloc_sections,
         target_features,
+        target_arch,
         num_function_imports,
         num_global_imports,
         num_defined_functions,
@@ -8582,6 +8902,7 @@ fn parse_linking_subsections<'data>(
     symbols: &mut Vec<WasmSymbol>,
     segment_infos: &mut Vec<WasmSegmentInfo<'data>>,
     init_funcs: &mut Vec<WasmInitFunc>,
+    target_arch: &mut Option<&'data str>,
 ) -> Result {
     let to_name_range = |s: &str| name_range_in(data, s);
     for sub in linking.subsections() {
@@ -8610,6 +8931,12 @@ fn parse_linking_subsections<'data>(
                         symbol_index: init.symbol_index,
                     });
                 }
+            }
+            Linking::TargetArch(arch) => {
+                ensure!(
+                    target_arch.replace(arch).is_none(),
+                    "Wasm linking section has multiple target architecture subsections"
+                );
             }
             // `ComdatInfo` and `Unknown` subsections are not consumed.
             _ => {}
@@ -8720,6 +9047,7 @@ mod tests {
             target_features: features,
             symbol_id_range: crate::symbol_db::SymbolIdRange::empty(),
             file_id: crate::input_data::FileId::new(0, file),
+            is_64: None,
             defined_function_live_ordinal: Vec::new(),
             defined_global_live_ordinal: Vec::new(),
             debug_sections: Vec::new(),
@@ -8845,8 +9173,8 @@ mod tests {
 
     #[test]
     fn linker_defined_data_symbol_addresses() {
-        let data_start = 1024u32;
-        let data_end = 1024u32;
+        let data_start = 1024u64;
+        let data_end = 1024u64;
         let page = wasm_page_size();
         let heap_end = heap_end_from_initial_pages(2).unwrap();
         let de = WasmLinkerSymbol::DataEnd
@@ -8910,7 +9238,7 @@ mod tests {
             )
             .unwrap()
             .expect("__wasm_first_page_end");
-        assert_eq!(u64::from(page_end), page);
+        assert_eq!(page_end, page);
 
         let he = WasmLinkerSymbol::HeapEnd
             .data_address(
@@ -8924,7 +9252,7 @@ mod tests {
             .expect("__heap_end");
         assert_eq!(he, heap_end);
         assert!(he >= hb);
-        assert_eq!(u64::from(he) % page, 0);
+        assert_eq!(he % page, 0);
 
         // If there is no output memory, `__heap_end` is not synthesised.
         assert!(
@@ -8943,9 +9271,9 @@ mod tests {
 
     #[test]
     fn stack_first_heap_base_follows_data_not_stack() {
-        let data_start = 1_048_576u32;
+        let data_start = 1_048_576u64;
         let data_end = 1_048_576 + 100;
-        let stack_size = 1_048_576u32;
+        let stack_size = 1_048_576u64;
         let hb = WasmLinkerSymbol::HeapBase
             .data_address(data_start, data_end, stack_size, Some(2 * 65_536), true)
             .unwrap()
@@ -8985,7 +9313,7 @@ mod tests {
     #[test]
     fn stack_high_is_sixteen_byte_aligned() {
         // Unaligned data_end must still yield a 16-byte-aligned stack top (wasm-ld).
-        for data_end in [1u32, 2, 7, 1025, 4738] {
+        for data_end in [1u64, 2, 7, 1025, 4738] {
             let sp = stack_high_after_data(data_end, DEFAULT_STACK_SIZE).unwrap();
             assert_eq!(sp % 16, 0, "data_end={data_end} sp={sp}");
             assert!(sp >= data_end + DEFAULT_STACK_SIZE);
@@ -8994,7 +9322,7 @@ mod tests {
 
     #[test]
     fn ensure_memory_covers_stack_and_matches_heap_end() {
-        let data_end = 1024u32;
+        let data_end = 1024u64;
         let mut layout = WasmLayout {
             data_end,
             memories: vec![MemoryType {
@@ -9016,7 +9344,7 @@ mod tests {
 
         let pages = ensure_memory_covers(&mut layout, DEFAULT_STACK_SIZE, false, None, None, false)
             .unwrap();
-        let expected_pages = (u64::from(data_end) + u64::from(DEFAULT_STACK_SIZE))
+        let expected_pages = (data_end + DEFAULT_STACK_SIZE)
             .div_ceil(wasm_page_size())
             .max(1);
         assert_eq!(pages, expected_pages);
@@ -9024,7 +9352,7 @@ mod tests {
         assert!(expected_pages > 1);
         assert_eq!(
             heap_end_from_initial_pages(pages).unwrap(),
-            u32::try_from(pages * wasm_page_size()).unwrap()
+            pages * wasm_page_size()
         );
     }
 
@@ -9033,6 +9361,7 @@ mod tests {
             &[input],
             &[ObjectImportResolutions::default()],
             &LinkerDefinedIndices::default(),
+            false,
         )
         .unwrap()
     }
@@ -9077,5 +9406,134 @@ mod tests {
         ));
         assert_eq!(with_data_reloc.types, [void_ty, data_only_ty]);
         assert_eq!(with_data_reloc.object_type_indices[0], [0, 1]);
+    }
+
+    #[test]
+    fn alignment_overflow_returns_error() {
+        let align32 = Alignment::new(32).unwrap();
+        assert!(checked_align_up(align32, 0xFFFF_FFFF_FFFF_FFF0, "test").is_err());
+        assert_eq!(checked_align_up(align32, 0x1000, "test").unwrap(), 0x1000);
+        assert!(heap_base_after_data(u64::MAX - 10).is_err());
+        assert!(stack_high_after_data(u64::MAX - 10, 16).is_err());
+        assert!(stack_pointer_init(u64::MAX - 10, DEFAULT_STACK_SIZE, false).is_err());
+        assert_eq!(heap_base_after_data(17).unwrap(), 32);
+    }
+
+    #[test]
+    fn tls_pointer_fixups_store_at_relocation_width() {
+        use wasmparser::Operator as O;
+
+        let fixups = [
+            TlsPointerFixup {
+                dest: 0,
+                offset: 12,
+                is_64: false,
+            },
+            TlsPointerFixup {
+                dest: 16,
+                offset: 24,
+                is_64: true,
+            },
+        ];
+        for is_64 in [false, true] {
+            let body = encode_init_tls_body(0, 0, &[], &fixups, &[], is_64).unwrap();
+            let func_body = wasmparser::FunctionBody::new(BinaryReader::new(&body, 0));
+            let mut ops_reader = func_body.get_operators_reader().unwrap();
+            let mut labels = Vec::new();
+            while !ops_reader.eof() {
+                let op = ops_reader.read().unwrap();
+                labels.push(match op {
+                    O::LocalGet { local_index } => format!("local.get {local_index}"),
+                    O::GlobalSet { global_index } => format!("global.set {global_index}"),
+                    O::GlobalGet { global_index } => format!("global.get {global_index}"),
+                    O::I32Const { value } => format!("i32.const {value}"),
+                    O::I64Const { value } => format!("i64.const {value}"),
+                    O::I64Add => "i64.add".to_owned(),
+                    O::I32Add => "i32.add".to_owned(),
+                    O::I32WrapI64 => "i32.wrap_i64".to_owned(),
+                    O::I64ExtendI32U => "i64.extend_i32_u".to_owned(),
+                    O::I32Store { .. } => "i32.store".to_owned(),
+                    O::I64Store { .. } => "i64.store".to_owned(),
+                    O::End => "end".to_owned(),
+                    other => format!("unexpected op: {other:?}"),
+                });
+            }
+            let expected: Vec<&str> = if is_64 {
+                vec![
+                    "local.get 0",
+                    "global.set 0",
+                    "i64.const 0",
+                    "global.get 0",
+                    "i64.add",
+                    "global.get 0",
+                    "i32.wrap_i64",
+                    "i32.const 12",
+                    "i32.add",
+                    "i32.store",
+                    "i64.const 16",
+                    "global.get 0",
+                    "i64.add",
+                    "global.get 0",
+                    "i64.const 24",
+                    "i64.add",
+                    "i64.store",
+                    "end",
+                ]
+            } else {
+                vec![
+                    "local.get 0",
+                    "global.set 0",
+                    "i32.const 0",
+                    "global.get 0",
+                    "i32.add",
+                    "global.get 0",
+                    "i32.const 12",
+                    "i32.add",
+                    "i32.store",
+                    "i32.const 16",
+                    "global.get 0",
+                    "i32.add",
+                    "global.get 0",
+                    "i64.extend_i32_u",
+                    "i64.const 24",
+                    "i64.add",
+                    "i64.store",
+                    "end",
+                ]
+            };
+            assert_eq!(
+                labels.iter().map(String::as_str).collect::<Vec<_>>(),
+                expected,
+                "is_64={is_64}"
+            );
+        }
+    }
+
+    #[test]
+    fn detect_object_is_64_from_table_imports() {
+        let module = wasm_encoder::Module::new().finish();
+        let file = parse_wasm_module(&module).unwrap();
+        let table64_import = [wasmparser::TableType {
+            element_type: wasmparser::RefType::FUNCREF,
+            initial: 1,
+            maximum: None,
+            shared: false,
+            table64: true,
+        }];
+        assert_eq!(
+            detect_object_is_64(&file, &[], &[], &table64_import).unwrap(),
+            Some(true)
+        );
+        let table32_import = wasmparser::TableType {
+            table64: false,
+            ..table64_import[0]
+        };
+        assert_eq!(
+            detect_object_is_64(&file, &[], &[], &[table32_import]).unwrap(),
+            Some(false)
+        );
+        assert!(
+            detect_object_is_64(&file, &[], &[], &[table32_import, table64_import[0]]).is_err()
+        );
     }
 }
