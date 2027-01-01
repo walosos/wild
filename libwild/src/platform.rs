@@ -12,6 +12,7 @@ use crate::grouping::Group;
 use crate::grouping::SequencedLinkerScript;
 use crate::input_data::FileLoader;
 use crate::input_data::InputBytes;
+use crate::input_data::InputLinkerScript;
 use crate::input_data::InputRef;
 use crate::input_data::ScriptData;
 use crate::layout;
@@ -37,6 +38,7 @@ use crate::output_section_id::SectionName;
 use crate::output_section_map::OutputSectionMap;
 use crate::output_section_part_map::OutputSectionPartMap;
 use crate::parsing::InternalSymDefInfo;
+use crate::parsing::ProcessedLinkerScript;
 use crate::part_id;
 use crate::part_id::PartId;
 use crate::program_segments::ProgramSegments;
@@ -377,6 +379,10 @@ pub(crate) trait Platform:
 
     /// Whether weak definitions take precedence over common symbols (unlike ELF).
     const WEAK_SYMBOLS_OVERRIDE_COMMON: bool = false;
+
+    /// Whether the platform handles linker scripts itself and needs the raw parsed scripts
+    /// retained in `SymbolDb`.
+    const KEEP_RAW_LINKER_SCRIPTS: bool = false;
 
     /// How existing regular output files are replaced when the user doesn't specify a mode.
     const DEFAULT_FILE_REPLACEMENT_MODE: FileReplacementMode =
@@ -1056,6 +1062,15 @@ pub(crate) trait Platform:
     }
 
     fn default_layout_rules(args: &Self::Args) -> Vec<SectionRule<'static>>;
+
+    fn process_linker_scripts<'data>(
+        scripts: &[InputLinkerScript<'data>],
+        output_sections: &mut OutputSections<'data, Self>,
+        builder: &mut LayoutRulesBuilder<'data>,
+        args: &Self::Args,
+    ) -> Result<Vec<ProcessedLinkerScript<'data, Self>>> {
+        crate::parsing::process_linker_scripts(scripts, output_sections, builder, args)
+    }
 
     /// Only called if a linker script that provides custom sections and layout rules is present.
     /// Gives the platform a chance to add extra built-in rules that need to be present even when a

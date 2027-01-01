@@ -34,7 +34,7 @@ use hashbrown::HashMap;
 use std::cell::OnceCell;
 
 /// Compute 1-based line number by counting newlines before `remainder` in `file_bytes`.
-fn line_number(file_bytes: &[u8], remainder: &[u8]) -> u32 {
+pub(crate) fn line_number(file_bytes: &[u8], remainder: &[u8]) -> u32 {
     let parsed_len = file_bytes.len().saturating_sub(remainder.len());
     let consumed = &file_bytes[..parsed_len];
     consumed.iter().filter(|&&b| b == b'\n').count() as u32 + 1

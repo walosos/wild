@@ -85,6 +85,7 @@ pub(crate) enum Command<'a> {
     Memory(Vec<MemoryRegion<'a>>),
     Phdrs(Vec<Phdr<'a>>),
     OutputFormat(OutputFormat<'a>),
+    Unsupported(&'static str),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -149,6 +150,7 @@ pub(crate) enum ContentsCommand<'a> {
     SetLocation(Location<'a>),
     Constructors,
     Assert(AssertCommand<'a>),
+    Unsupported(&'static str),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -270,10 +272,17 @@ pub(crate) enum Expression<'a> {
     Assert(AssertCommand<'a>),
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum SectionSort {
+    None,
+    ByName,
+    ByAlignment,
+}
+
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) struct SectionPattern<'a> {
     pub(crate) name: &'a [u8],
-    pub(crate) sorted: bool,
+    pub(crate) sort: SectionSort,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -349,6 +358,14 @@ impl<'data> LinkerScript<'data> {
                 path.display()
             )
         })?;
+
+        if let Some(construct) = find_unsupported(&commands) {
+            return Err(error!(
+                "Failed to parse linker script `{}`:\n{} is not supported in linker scripts",
+                path.display(),
+                construct
+            ));
+        }
 
         Ok(LinkerScript { commands })
     }
@@ -434,6 +451,13 @@ fn parse_command<'input>(input: &mut &'input BStr) -> winnow::Result<Command<'in
         }
         b"MEMORY" => Command::Memory(parse_memory(input)?),
         b"PHDRS" => Command::Phdrs(parse_phdrs(input)?),
+        b"OVERLAY" => {
+            skip_comments_and_whitespace(input)?;
+            if input.starts_with(b"{") {
+                skip_balanced(input, b'{', b'}')?;
+            }
+            Command::Unsupported("OVERLAY")
+        }
         other => {
             if let Some(op) = opt(parse_assignment_op).parse_next(input)? {
                 // Symbol definition
@@ -1367,6 +1391,20 @@ fn parse_at_address<'input>(input: &mut &'input BStr) -> winnow::Result<Expressi
 fn parse_contents_command<'input>(
     input: &mut &'input BStr,
 ) -> winnow::Result<ContentsCommand<'input>> {
+    skip_comments_and_whitespace(input)?;
+    let mut look = *input;
+    if let Ok(token) = parse_token(&mut look)
+        && let Some(construct) = unsupported_data_command_keyword(token)
+    {
+        let _ = parse_token(input)?;
+        skip_comments_and_whitespace(input)?;
+        if input.starts_with(b"(") {
+            skip_balanced(input, b'(', b')')?;
+        }
+        skip_comments_and_whitespace(input)?;
+        return Ok(ContentsCommand::Unsupported(construct));
+    }
+
     alt((
         parse_contents_provide,
         parse_contents_assert,
@@ -1417,6 +1455,36 @@ fn parse_constructors<'input>(input: &mut &'input BStr) -> winnow::Result<Conten
 }
 
 fn parse_matcher<'input>(input: &mut &'input BStr) -> winnow::Result<ContentsCommand<'input>> {
+    let mut look = *input;
+    let file_token = parse_token(&mut look)?;
+    if let Some(construct) = unsupported_matcher_keyword(file_token) {
+        let _ = parse_token(input)?;
+        skip_comments_and_whitespace(input)?;
+        if input.starts_with(b"(") {
+            skip_balanced(input, b'(', b')')?;
+        }
+        skip_comments_and_whitespace(input)?;
+        opt(';').parse_next(input)?;
+        skip_comments_and_whitespace(input)?;
+        return Ok(ContentsCommand::Unsupported(construct));
+    }
+
+    skip_comments_and_whitespace(&mut look)?;
+    if look.starts_with(b"(") {
+        let mut block = look;
+        skip_balanced(&mut block, b'(', b')')?;
+        let consumed = look.len() - block.len();
+        if let Some(construct) = contains_unsupported_matcher_keyword(&look[..consumed]) {
+            let _ = parse_token(input)?;
+            skip_comments_and_whitespace(input)?;
+            skip_balanced(input, b'(', b')')?;
+            skip_comments_and_whitespace(input)?;
+            opt(';').parse_next(input)?;
+            skip_comments_and_whitespace(input)?;
+            return Ok(ContentsCommand::Unsupported(construct));
+        }
+    }
+
     let matcher = alt((parse_keep, parse_matcher_pattern)).parse_next(input)?;
     opt(';').parse_next(input)?;
     skip_comments_and_whitespace(input)?;
@@ -1458,11 +1526,11 @@ fn parse_matcher_pattern<'input>(input: &mut &'input BStr) -> winnow::Result<Mat
     })
 }
 
-fn parse_sort(input: &mut &BStr) -> winnow::Result<bool> {
+fn parse_sort(input: &mut &BStr) -> winnow::Result<SectionSort> {
     let sort_kw = alt((
-        "SORT_BY_NAME".map(|_| true),
-        "SORT_BY_ALIGNMENT".map(|_| false),
-        "SORT".map(|_| true),
+        "SORT_BY_NAME".map(|_| SectionSort::ByName),
+        "SORT_BY_ALIGNMENT".map(|_| SectionSort::ByAlignment),
+        "SORT".map(|_| SectionSort::ByName),
     ))
     .parse_next(input)?;
     Ok(sort_kw)
@@ -1470,7 +1538,7 @@ fn parse_sort(input: &mut &BStr) -> winnow::Result<bool> {
 
 fn parse_pattern<'input>(input: &mut &'input BStr) -> winnow::Result<SectionPattern<'input>> {
     let sort_kw = opt(parse_sort).parse_next(input)?;
-    let sorted = sort_kw.unwrap_or(false);
+    let sort = sort_kw.unwrap_or(SectionSort::None);
 
     if sort_kw.is_some() {
         skip_comments_and_whitespace(input)?;
@@ -1491,7 +1559,79 @@ fn parse_pattern<'input>(input: &mut &'input BStr) -> winnow::Result<SectionPatt
         skip_comments_and_whitespace(input)?;
     }
 
-    Ok(SectionPattern { name, sorted })
+    Ok(SectionPattern { name, sort })
+}
+
+fn unsupported_matcher_keyword(token: &[u8]) -> Option<&'static str> {
+    match token {
+        b"EXCLUDE_FILE" => Some("EXCLUDE_FILE"),
+        _ => None,
+    }
+}
+
+fn unsupported_data_command_keyword(token: &[u8]) -> Option<&'static str> {
+    match token {
+        b"FILL" => Some("FILL"),
+        b"BYTE" => Some("BYTE"),
+        b"SHORT" => Some("SHORT"),
+        b"LONG" => Some("LONG"),
+        b"QUAD" => Some("QUAD"),
+        _ => None,
+    }
+}
+
+fn contains_unsupported_matcher_keyword(bytes: &[u8]) -> Option<&'static str> {
+    const KEYWORD: &[u8] = b"EXCLUDE_FILE";
+    bytes
+        .windows(KEYWORD.len() + 1)
+        .find(|window| &window[..KEYWORD.len()] == KEYWORD && window[KEYWORD.len()] == b'(')
+        .map(|_| "EXCLUDE_FILE")
+}
+
+fn skip_balanced(input: &mut &BStr, open: u8, close: u8) -> winnow::Result<()> {
+    if !input.starts_with(&[open]) {
+        return Err(ContextError::new());
+    }
+    let bytes: &[u8] = input;
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                *input = &input[i + 1..];
+                return Ok(());
+            }
+        }
+    }
+    Err(ContextError::new())
+}
+
+fn find_unsupported(commands: &[Command]) -> Option<&'static str> {
+    for command in commands {
+        match command {
+            Command::Unsupported(construct) => return Some(construct),
+            Command::Group(children) | Command::AsNeeded(children) => {
+                if let Some(construct) = find_unsupported(children) {
+                    return Some(construct);
+                }
+            }
+            Command::Sections(sections) => {
+                for section_command in &sections.commands {
+                    if let SectionCommand::Section(section) = section_command {
+                        for content in &section.commands {
+                            if let ContentsCommand::Unsupported(construct) = content {
+                                return Some(construct);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn parse_contents_assert<'input>(
@@ -1758,11 +1898,11 @@ mod tests {
                         input_section_name_patterns: vec![
                             SectionPattern {
                                 name: b".text",
-                                sorted: false,
+                                sort: SectionSort::None,
                             },
                             SectionPattern {
                                 name: b".text2",
-                                sorted: false,
+                                sort: SectionSort::None,
                             },
                         ],
                     }),
@@ -1771,7 +1911,7 @@ mod tests {
                         input_file_pattern: None,
                         input_section_name_patterns: vec![SectionPattern {
                             name: b".text3",
-                            sorted: false,
+                            sort: SectionSort::None,
                         }],
                     }),
                 ],
@@ -1797,7 +1937,7 @@ mod tests {
                     input_file_pattern: None,
                     input_section_name_patterns: vec![SectionPattern {
                         name: b"___ksymtab+",
-                        sorted: false,
+                        sort: SectionSort::None,
                     }],
                 })],
                 alignment: Some(Expression::Number(8)),
@@ -1856,7 +1996,7 @@ mod tests {
                                         input_file_pattern: None,
                                         input_section_name_patterns: vec![SectionPattern {
                                             name: b".rodata.foo",
-                                            sorted: false,
+                                            sort: SectionSort::None,
                                         }],
                                     }),
                                     ContentsCommand::SetLocation(Location {
@@ -2006,11 +2146,11 @@ mod tests {
                         input_section_name_patterns: vec![
                             SectionPattern {
                                 name: b".text",
-                                sorted: false,
+                                sort: SectionSort::None,
                             },
                             SectionPattern {
                                 name: b".text2",
-                                sorted: false,
+                                sort: SectionSort::None,
                             },
                         ],
                     }),
@@ -2019,7 +2159,7 @@ mod tests {
                         input_file_pattern: None,
                         input_section_name_patterns: vec![SectionPattern {
                             name: b".text3",
-                            sorted: false,
+                            sort: SectionSort::None,
                         }],
                     }),
                 ],
@@ -2045,7 +2185,7 @@ mod tests {
                     input_file_pattern: Some(b"*crtbegin*.o"),
                     input_section_name_patterns: vec![SectionPattern {
                         name: b".ctors",
-                        sorted: false,
+                        sort: SectionSort::None,
                     }],
                 })],
                 alignment: None,
@@ -2070,7 +2210,7 @@ mod tests {
                     input_file_pattern: Some(b"crti.o"),
                     input_section_name_patterns: vec![SectionPattern {
                         name: b".init",
-                        sorted: false,
+                        sort: SectionSort::None,
                     }],
                 })],
                 alignment: None,
@@ -2103,7 +2243,7 @@ mod tests {
                                 input_file_pattern: None,
                                 input_section_name_patterns: vec![SectionPattern {
                                     name: b".text",
-                                    sorted: false,
+                                    sort: SectionSort::None,
                                 }],
                             })],
                             alignment: None,
@@ -2147,7 +2287,7 @@ mod tests {
                                 input_file_pattern: None,
                                 input_section_name_patterns: vec![SectionPattern {
                                     name: b".text",
-                                    sorted: false,
+                                    sort: SectionSort::None,
                                 }],
                             })],
                             alignment: None,
@@ -2510,6 +2650,75 @@ mod tests {
         .unwrap();
 
         assert_eq!(unquoted, quoted);
+    }
+
+    #[test]
+    fn test_sort_kinds_are_preserved() {
+        check_section_command(
+            ".text : { *(SORT(.a) SORT_BY_NAME(.b) SORT_BY_ALIGNMENT(.c)) }",
+            &SectionCommand::Section(Box::new(Section {
+                output_section_name: b".text",
+                commands: vec![ContentsCommand::Matcher(Matcher {
+                    must_keep: false,
+                    input_file_pattern: None,
+                    input_section_name_patterns: vec![
+                        SectionPattern {
+                            name: b".a",
+                            sort: SectionSort::ByName,
+                        },
+                        SectionPattern {
+                            name: b".b",
+                            sort: SectionSort::ByName,
+                        },
+                        SectionPattern {
+                            name: b".c",
+                            sort: SectionSort::ByAlignment,
+                        },
+                    ],
+                })],
+                alignment: None,
+                start_address_expression: None,
+                phdrs: vec![],
+                at_address: None,
+                region: None,
+                fill: None,
+                attributes: None,
+            })),
+        );
+    }
+
+    #[test]
+    fn test_unsupported_constructs_are_explicit_errors() {
+        let cases = [
+            (
+                "EXCLUDE_FILE",
+                "SECTIONS { .text : { EXCLUDE_FILE(foo.o) *(.text) } }",
+            ),
+            (
+                "EXCLUDE_FILE",
+                "SECTIONS { .text : { *(.text EXCLUDE_FILE(foo.o)) } }",
+            ),
+            ("FILL", "SECTIONS { .text : { FILL(0x12) } }"),
+            ("BYTE", "SECTIONS { .text : { BYTE(0x12) } }"),
+            ("SHORT", "SECTIONS { .text : { SHORT(0x12) } }"),
+            ("LONG", "SECTIONS { .text : { LONG(0x12) } }"),
+            ("QUAD", "SECTIONS { .text : { QUAD(0x12) } }"),
+            ("OVERLAY", "OVERLAY { .text : { *(.text) } }"),
+        ];
+
+        for (construct, script) in cases {
+            let error = parse_script(script)
+                .expect_err("expected unsupported construct error")
+                .to_string();
+            assert!(
+                error.contains(construct),
+                "expected `{construct}` in error, got: {error}"
+            );
+            assert!(
+                error.contains("not supported"),
+                "expected `not supported` in error, got: {error}"
+            );
+        }
     }
 
     #[test]

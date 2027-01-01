@@ -11,6 +11,7 @@ use crate::error::Result;
 use crate::platform;
 use crate::platform::Args as _;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Loadable segment alignment for wasm. Wasm doesn't really have program
@@ -71,6 +72,8 @@ pub struct WasmArgs {
     pub(crate) strip_all: bool,
     /// Section names passed to `--keep-section`.
     pub(crate) keep_sections: Vec<String>,
+    /// Linker script path supplied with `-T` / `--script`.
+    pub(crate) linker_script_path: Option<PathBuf>,
 }
 
 impl WasmArgs {
@@ -125,6 +128,7 @@ impl Default for WasmArgs {
             strip_debug: false,
             strip_all: false,
             keep_sections: Vec::new(),
+            linker_script_path: None,
         }
     }
 }
@@ -228,6 +232,25 @@ pub(crate) fn parse<S: AsRef<str>, I: Iterator<Item = S>>(
 
 fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
     let mut parser = ArgumentParser::<WasmArgs>::new();
+
+    parser
+        .declare_with_param()
+        .long("script")
+        .prefix("T")
+        .help("Use linker script")
+        .execute(|args, _modifier_stack, value| {
+            if args.linker_script_path.is_some() {
+                bail!("only one linker script is supported for Wasm");
+            }
+            if value.starts_with("text=") || value.starts_with("data=") || value.starts_with("bss=")
+            {
+                bail!("-T{value} is not supported for Wasm");
+            }
+            args.common.save_dir.handle_file(value);
+            args.common.add_script(value);
+            args.linker_script_path = Some(PathBuf::from(value));
+            Ok(())
+        });
 
     parser
         .declare_with_param()

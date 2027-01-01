@@ -4159,7 +4159,8 @@ fn create_internal_symbol_resolution<'data, P: Platform>(
     let raw_value = match def_info.placement {
         SymbolPlacement::Undefined
         | SymbolPlacement::ForceUndefined
-        | SymbolPlacement::PlatformSpecific(_) => 0,
+        | SymbolPlacement::PlatformSpecific(_)
+        | SymbolPlacement::WasmScript => 0,
         SymbolPlacement::SectionStart(section_id) => {
             resources.section_layouts.get(section_id).mem_offset
         }

@@ -17,6 +17,7 @@ use crate::linker_script;
 use crate::linker_script::ContentsCommand;
 use crate::linker_script::Expression;
 use crate::linker_script::SectionCommand;
+use crate::linker_script::SectionSort;
 use crate::output_section_id::OutputSectionId;
 use crate::output_section_id::SectionIdentity;
 use crate::output_section_id::SectionLocationInfo;
@@ -374,7 +375,7 @@ impl<'data> LayoutRulesBuilder<'data> {
                                             let output_info = SectionOutputInfo {
                                                 section_id,
                                                 must_keep: matcher.must_keep,
-                                                sorted: pattern.sorted,
+                                                sorted: matches!(pattern.sort, SectionSort::ByName),
                                             };
 
                                             let outcome = SectionRuleOutcome::section_rule_from_id::<
@@ -426,6 +427,12 @@ impl<'data> LayoutRulesBuilder<'data> {
                                             Some(primary_section_id),
                                         );
                                         inner_lc_idx += 1;
+                                    }
+                                    ContentsCommand::Unsupported(construct) => {
+                                        crate::bail!(
+                                            "{} is not supported in linker scripts",
+                                            construct
+                                        );
                                     }
                                     // The CONSTRUCTORS command is used in legacy file formats only.
                                     // On ELF it is a nop.

@@ -103,6 +103,9 @@ pub(crate) enum SymbolPlacement<'data, P: Platform> {
 
     /// Platform-specific linker symbol.
     PlatformSpecific(P::PlatformSpecificSymbol),
+
+    /// A linker-script-defined symbol whose value is assigned by the platform layout.
+    WasmScript,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

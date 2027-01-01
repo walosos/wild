@@ -25,7 +25,6 @@ use crate::layout_rules::LayoutRulesBuilder;
 use crate::output_section_id::OutputSectionId;
 use crate::output_section_id::OutputSections;
 use crate::output_section_map::OutputSectionMap;
-use crate::parsing;
 use crate::parsing::InternalSymDefInfo;
 use crate::parsing::Prelude;
 use crate::parsing::Redirect;
@@ -107,6 +106,9 @@ pub struct SymbolDb<'data, P: Platform> {
     /// sections, this will indicate the part that the section would have been placed in had it
     /// been loaded.
     pub(crate) section_part_ids: Vec<PartId>,
+
+    /// Parsed linker scripts retained for platforms that process them themselves.
+    pub(crate) platform_linker_scripts: Vec<InputLinkerScript<'data>>,
 }
 
 /// Borrows from a SymbolDb, but allows temporary atomic access to some of the tables. These tables
@@ -369,6 +371,7 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
             output_kind,
             herd,
             section_part_ids: Vec::new(),
+            platform_linker_scripts: Vec::new(),
             next_input_section_id: crate::input_section_id::InputSectionId::from_usize(0),
         };
 
@@ -393,7 +396,7 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
 
         let parsed_objects = loaded.objects.into_iter().try_collect()?;
 
-        let processed_linker_scripts = parsing::process_linker_scripts(
+        let processed_linker_scripts = P::process_linker_scripts(
             &loaded.linker_scripts,
             output_sections,
             layout_rules_builder,
@@ -474,6 +477,10 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
                 }
             },
         );
+
+        if P::KEEP_RAW_LINKER_SCRIPTS {
+            self.platform_linker_scripts = loaded.linker_scripts;
+        }
 
         Ok(())
     }
@@ -1010,6 +1017,12 @@ impl<'data, P: Platform> SymbolDb<'data, P> {
 
     pub(crate) fn entry_point(&self) -> crate::platform::EntryPoint<'_> {
         self.args.entry_point(self.entry)
+    }
+
+    pub(crate) fn is_platform_script_symbol(&self, symbol_id: SymbolId) -> bool {
+        let def_id = self.definition(symbol_id);
+        let file_id = self.file_id_for_symbol(def_id);
+        matches!(&self.groups[file_id.group()], Group::LinkerScripts(_))
     }
 
     pub(crate) fn entry_symbol_name(&self) -> Option<&[u8]> {
@@ -2191,7 +2204,7 @@ impl<'data, P: Platform> Prelude<'data, P> {
                     outputs.add_non_versioned(PendingSymbol::new(symbol_id, definition.name));
                     ValueFlags::NON_INTERPOSABLE
                 }
-                SymbolPlacement::PlatformSpecific(_) => {
+                SymbolPlacement::PlatformSpecific(_) | SymbolPlacement::WasmScript => {
                     outputs.add_non_versioned(PendingSymbol::new(symbol_id, definition.name));
                     ValueFlags::NON_INTERPOSABLE | ValueFlags::ABSOLUTE
                 }
@@ -2224,7 +2237,8 @@ impl<P: Platform> InternalSymDefInfo<'_, P> {
             SymbolPlacement::Redirect(Redirect { ref loc, .. }) => loc.section_id(),
             SymbolPlacement::Undefined
             | SymbolPlacement::ForceUndefined
-            | SymbolPlacement::PlatformSpecific(_) => None,
+            | SymbolPlacement::PlatformSpecific(_)
+            | SymbolPlacement::WasmScript => None,
             SymbolPlacement::SectionStart(i) => Some(i),
             SymbolPlacement::SectionEnd(i) => Some(i),
             SymbolPlacement::TlsEnd(i) => Some(i),

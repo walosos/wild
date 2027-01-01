@@ -10,6 +10,9 @@ use crate::layout;
 use crate::layout_rules::SectionKind;
 use crate::layout_rules::SectionRule;
 use crate::layout_rules::SectionRuleOutcome;
+use crate::linker_script::Command;
+use crate::linker_script::ContentsCommand;
+use crate::linker_script::SectionCommand;
 use crate::output_section_id::OutputSectionId;
 use crate::output_section_id::SectionIdentity;
 use crate::output_section_id::SectionName;
@@ -255,7 +258,7 @@ pub(crate) struct WasmSegmentInfo<'data> {
 }
 
 impl WasmSegmentInfo<'_> {
-    fn is_tls(self) -> bool {
+    pub(crate) fn is_tls(self) -> bool {
         self.flags.contains(wasmparser::SegmentFlags::TLS)
             || self.name.starts_with(".tdata")
             || self.name.starts_with(".tbss")
@@ -519,6 +522,8 @@ pub(crate) struct WasmDataSegmentLayout<'data> {
     pub(crate) output_memory_index: u32,
     /// Byte offset within linear memory, or within the TLS block for a shared-memory template.
     pub(crate) output_memory_offset: u64,
+    /// Virtual memory address used for symbol and relocation values.
+    pub(crate) output_memory_vma: u64,
     /// Encoded size of this segment within the output data section payload.
     pub(crate) encoded_output_size: u32,
     /// Passive segments are not placed in linear memory.
@@ -1870,7 +1875,7 @@ fn output_const_init_expr_size(offset: u64, is_64: bool) -> Result<u32> {
     Ok(1 + sleb128_size(value) as u32 + 1)
 }
 
-fn output_data_segment_encoded_size(
+pub(crate) fn output_data_segment_encoded_size(
     data_len: usize,
     output_memory_offset: u64,
     output_memory_index: u32,
@@ -2009,6 +2014,42 @@ fn data_segment_is_tls(input: &WasmObjectLayoutInput<'_>, original_index: u32) -
     })
 }
 
+fn file_data_segment_is_tls(file: &File<'_>, original_index: u32) -> bool {
+    if let Some(info) = file.segment_infos.get(original_index as usize)
+        && info.is_tls()
+    {
+        return true;
+    }
+    file.symbols.iter().any(|sym| {
+        sym.kind == WasmSymbolKind::Data
+            && !sym.is_undefined()
+            && sym.index == original_index
+            && SymbolFlags::from_bits_truncate(sym.flags).contains(SymbolFlags::TLS)
+    })
+}
+
+fn validate_script_input_data_segments(file: &File<'_>, file_display: &str) -> Result {
+    let segments = file.data_segments()?;
+    for (index, segment) in segments.iter().enumerate() {
+        let index = u32::try_from(index).context("too many Wasm data segments")?;
+        let name = file.segment_infos.get(index as usize).map_or_else(
+            || format!("segment {index}"),
+            |info| format!("`{}`", info.name),
+        );
+        if file_data_segment_is_tls(file, index) {
+            bail!(
+                "Wasm TLS data segment {name} in `{file_display}` is not supported with linker scripts"
+            );
+        }
+        if matches!(segment.kind, DataKind::Passive) {
+            bail!(
+                "Wasm input passive data segment {name} in `{file_display}` is not supported with linker scripts"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn input_has_tls_segments(input: &WasmObjectLayoutInput<'_>) -> bool {
     (0..input.data_segments.len())
         .any(|i| data_segment_is_tls(input, data_segment_original_index(input, i)))
@@ -2141,10 +2182,55 @@ fn layout_object_data<'data>(
             payload_start,
             output_memory_index,
             output_memory_offset,
+            output_memory_vma: output_memory_offset,
             encoded_output_size,
             passive,
             tls_template,
             shared_init,
+        });
+    }
+    Ok(segments)
+}
+
+/// Build data segment layouts without assigning addresses. Addresses are assigned by the linker
+/// script placement pass.
+fn collect_object_data_layouts<'data>(
+    input: &WasmObjectLayoutInput<'data>,
+    index_map: &WasmObjectIndexMap,
+) -> Result<Vec<WasmDataSegmentLayout<'data>>> {
+    let segment_reloc_ranges =
+        classify_data_reloc_ranges(&input.data_segments, &input.data_relocations);
+    let mut segments = Vec::with_capacity(input.data_segments.len());
+    for (filtered_idx, segment) in input.data_segments.iter().enumerate() {
+        let original_index = data_segment_original_index(input, filtered_idx);
+        ensure!(
+            !data_segment_is_tls(input, original_index),
+            "Wasm TLS data segment is not supported with linker scripts"
+        );
+        let memory_index = match segment.kind {
+            DataKind::Active { memory_index, .. } => {
+                remap_wasm_index(&index_map.memory_indices, memory_index, "memory")?
+            }
+            DataKind::Passive => {
+                bail!("Wasm input passive data segment is not supported with linker scripts")
+            }
+        };
+        let (reloc_range, payload_start) = segment_reloc_ranges
+            .get(filtered_idx)
+            .cloned()
+            .unwrap_or((0..0, 0));
+        segments.push(WasmDataSegmentLayout {
+            segment_index: original_index,
+            data: segment.data,
+            reloc_range,
+            payload_start,
+            output_memory_index: memory_index,
+            output_memory_offset: 0,
+            output_memory_vma: 0,
+            encoded_output_size: 0,
+            passive: false,
+            tls_template: false,
+            shared_init: false,
         });
     }
     Ok(segments)
@@ -2969,9 +3055,9 @@ fn wasm_gc_unit_for_symbol(file: &File<'_>, symbol: &WasmSymbol) -> Option<WasmG
 }
 
 #[derive(Debug)]
-struct WasmObjectLayoutInput<'data> {
+pub(crate) struct WasmObjectLayoutInput<'data> {
     /// Input module bytes.
-    data: &'data [u8],
+    pub(crate) data: &'data [u8],
     types: Vec<wasmparser::FuncType>,
     function_imports: Vec<WasmFunctionImport<'data>>,
     global_imports: Vec<WasmGlobalImport<'data>>,
@@ -2986,15 +3072,15 @@ struct WasmObjectLayoutInput<'data> {
     memories: Vec<MemoryType>,
     unsupported_output: Vec<&'static str>,
     code_relocations: Vec<WasmRelocation>,
-    data_segments: Vec<WasmDataSegment<'data>>,
-    data_segment_original_indices: Vec<u32>,
-    segment_infos: &'data [WasmSegmentInfo<'data>],
+    pub(crate) data_segments: Vec<WasmDataSegment<'data>>,
+    pub(crate) data_segment_original_indices: Vec<u32>,
+    pub(crate) segment_infos: &'data [WasmSegmentInfo<'data>],
     data_relocations: Vec<WasmRelocation>,
-    symbols: &'data [WasmSymbol],
+    pub(crate) symbols: &'data [WasmSymbol],
     init_funcs: &'data [WasmInitFunc],
     target_features: &'data [WasmTargetFeature<'data>],
-    symbol_id_range: crate::symbol_db::SymbolIdRange,
-    file_id: crate::input_data::FileId,
+    pub(crate) symbol_id_range: crate::symbol_db::SymbolIdRange,
+    pub(crate) file_id: crate::input_data::FileId,
     is_64: Option<bool>,
     defined_function_live_ordinal: Vec<u32>,
     defined_global_live_ordinal: Vec<u32>,
@@ -3929,6 +4015,12 @@ fn resolve_one_import<'data>(
                 .unwrap_or(ImportResolution::Unresolved),
         );
     }
+    if symbol_db.is_platform_script_symbol(def_id) {
+        bail!(
+            "Wasm linker-script symbol `{}` cannot satisfy a Wasm import",
+            symbol_db.symbol_name_for_display(def_id)
+        );
+    }
 
     let Some(&def_obj_idx) = file_id_to_index.get(&def_file_id) else {
         return Ok(ImportResolution::Unresolved);
@@ -4100,6 +4192,7 @@ enum GotMemDef {
         symbol_offset: usize,
     },
     LinkerDefined(WasmLinkerSymbol),
+    Script(SymbolId),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4380,6 +4473,9 @@ fn resolve_got_mem_def(
     symbol_db: &SymbolDb<'_, Wasm>,
     file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
 ) -> Result<GotMemDef> {
+    if symbol_db.is_platform_script_symbol(def_id) {
+        return Ok(GotMemDef::Script(def_id));
+    }
     let def_file_id = symbol_db.file_id_for_symbol(def_id);
     if let Some(&def_obj_idx) = file_id_to_index.get(&def_file_id) {
         let def_input = &layout_inputs[def_obj_idx];
@@ -4867,6 +4963,7 @@ fn fill_got_mem_inits(
     layout: &mut WasmLayout<'_>,
     indices: &LinkerDefinedIndices,
     got_mem: &GotMem,
+    script_symbol_values: &HashMap<SymbolId, u64>,
     data_start: u64,
     data_end: u64,
     stack_size: u64,
@@ -4903,6 +5000,11 @@ fn fill_got_mem_inits(
                         )
                     })?,
             ),
+            GotMemDef::Script(symbol_id) => {
+                WasmDataAddress::Placed(*script_symbol_values.get(&symbol_id).with_context(
+                    || format!("GOT.mem linker-script symbol {symbol_id} has no value"),
+                )?)
+            }
         };
         // Shared-memory TLS has no single address. `__wasm_init_tls` writes this mutable slot.
         if matches!(addr, WasmDataAddress::TlsOffset(_)) {
@@ -5813,11 +5915,16 @@ fn fill_stack_pointer_init(
     indices: &LinkerDefinedIndices,
     stack_size: u64,
     stack_first: bool,
+    script_mode: bool,
 ) -> Result {
     let Some(defined_slot) = indices.stack_pointer_defined_slot else {
         return Ok(());
     };
-    let sp = stack_pointer_init(layout.data_end, stack_size, stack_first)?;
+    let sp = if script_mode {
+        0
+    } else {
+        stack_pointer_init(layout.data_end, stack_size, stack_first)?
+    };
     let global = layout
         .globals
         .get_mut(defined_slot as usize)
@@ -6318,8 +6425,9 @@ fn wasm_name_inputs<'data>(
     got_mem: &GotMem,
     got_func: &GotFunc,
     layout_inputs: &[WasmObjectLayoutInput<'data>],
+    symbol_db: &SymbolDb<'data, Wasm>,
     demangle: bool,
-) -> WasmNameInputs<'data> {
+) -> Result<WasmNameInputs<'data>> {
     let got_mem_sources = got_mem
         .entries
         .iter()
@@ -6334,11 +6442,17 @@ fn wasm_name_inputs<'data>(
                         .get(symbol_offset)
                         .and_then(|sym| wasm_symbol_name_str(input.data, sym))
                 });
-                WasmGotMemSource::Symbol(name)
+                Ok(WasmGotMemSource::Symbol(name))
             }
-            GotMemDef::LinkerDefined(known) => WasmGotMemSource::LinkerDefined(known),
+            GotMemDef::LinkerDefined(known) => Ok(WasmGotMemSource::LinkerDefined(known)),
+            GotMemDef::Script(symbol_id) => {
+                let name = symbol_db.symbol_name(symbol_id)?;
+                let name = core::str::from_utf8(name.bytes())
+                    .context("invalid UTF-8 in Wasm linker-script symbol name")?;
+                Ok(WasmGotMemSource::Symbol(Some(name)))
+            }
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let got_func_names = got_func
         .entries
         .iter()
@@ -6351,7 +6465,7 @@ fn wasm_name_inputs<'data>(
             })
         })
         .collect();
-    WasmNameInputs {
+    Ok(WasmNameInputs {
         demangle,
         memory_base_global: indices.memory_base_global,
         table_base_global: indices.table_base_global,
@@ -6367,7 +6481,7 @@ fn wasm_name_inputs<'data>(
         got_func_global_base: indices.got_func_global_base,
         got_mem: got_mem_sources,
         got_func_names,
-    }
+    })
 }
 
 /// A symbol exported by `--export-dynamic`.
@@ -6447,6 +6561,9 @@ fn collect_force_data_exports<'data>(
             continue;
         };
         let def_id = symbol_db.definition(symbol_id);
+        if symbol_db.is_platform_script_symbol(def_id) {
+            bail!("--export of linker-script-defined symbol `{name}` is not supported for Wasm");
+        }
         let def_file_id = symbol_db.file_id_for_symbol(def_id);
         let Some(&object_index) = file_id_to_index.get(&def_file_id) else {
             continue;
@@ -6572,6 +6689,34 @@ fn ensure_dynamic_exports<'data>(
     Ok(())
 }
 
+fn collect_script_symbol_values<'data>(
+    symbol_db: &SymbolDb<'data, Wasm>,
+    values: &HashMap<Vec<u8>, u64>,
+) -> Result<HashMap<SymbolId, u64>> {
+    let mut result = HashMap::new();
+    for group in &symbol_db.groups {
+        let crate::grouping::Group::LinkerScripts(scripts) = group else {
+            continue;
+        };
+        for script in scripts {
+            for (index, def) in script.parsed.symbol_defs.iter().enumerate() {
+                if !matches!(def.placement, crate::parsing::SymbolPlacement::WasmScript) {
+                    continue;
+                }
+                let symbol_id = script.symbol_id_range.offset_to_id(index);
+                let value = *values.get(def.name).ok_or_else(|| {
+                    crate::error!(
+                        "Wasm linker script symbol `{}` has no assigned value",
+                        String::from_utf8_lossy(def.name)
+                    )
+                })?;
+                result.insert(symbol_id, value);
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn build_output_module_layout<'data, 'files>(
     groups: &'files mut [layout::GroupState<'data, Wasm>],
     symbol_db: &crate::symbol_db::SymbolDb<'data, Wasm>,
@@ -6679,6 +6824,8 @@ where
     let shared_memory = symbol_db.args.shared_memory;
     let import_memory = symbol_db.args.memory_import();
     let export_memory = &symbol_db.args.export_memory;
+    let script = symbol_db.platform_linker_scripts.first();
+    let script_mode = script.is_some();
 
     if stack_size > 0 {
         ensure_stack_size_aligned(stack_size)?;
@@ -6701,12 +6848,15 @@ where
         check_features: symbol_db.args.check_features,
         ..WasmLayout::default()
     };
-    let data_start = if stack_first {
+    let data_start = if script_mode {
+        0
+    } else if stack_first {
         stack_size
     } else {
         layout.memory_base
     };
     let mut memory_cursor = data_start;
+    let mut script_symbol_values: HashMap<SymbolId, u64> = HashMap::new();
     {
         timing_phase!("Merge Wasm object layouts");
         let n_objects = object_index_maps.len();
@@ -6784,54 +6934,75 @@ where
             timing_phase!("Layout Wasm data segments");
             let n_objects = layout_inputs.len();
             layout.object_data_layouts = (0..n_objects).map(|_| Vec::new()).collect();
-            for (obj_idx, input) in layout_inputs.iter().enumerate() {
-                layout.object_data_layouts[obj_idx] = layout_object_data(
-                    input,
-                    &layout.object_index_maps[obj_idx],
-                    &mut memory_cursor,
-                    false,
-                    shared_memory,
-                    is_64,
-                    None,
-                )?;
-            }
-            if layout_inputs.iter().any(input_has_tls_segments) {
-                if layout.shared_memory_tls {
-                    layout.tls_align = max_tls_alignment(&layout_inputs).value();
-                    layout.tls_base = 0;
-                    let mut tls_cursor = 0u64;
-                    for (obj_idx, input) in layout_inputs.iter().enumerate() {
-                        let tls_segments = layout_object_data(
-                            input,
-                            &layout.object_index_maps[obj_idx],
-                            &mut memory_cursor,
-                            true,
-                            false,
-                            is_64,
-                            Some(&mut tls_cursor),
-                        )?;
-                        layout.object_data_layouts[obj_idx].extend(tls_segments);
-                    }
-                    layout.tls_size = tls_cursor;
-                } else {
-                    let tls_align = max_tls_alignment(&layout_inputs);
-                    memory_cursor = checked_align_up(tls_align, memory_cursor, "Wasm TLS base")?;
-                    layout.tls_base = memory_cursor;
-                    for (obj_idx, input) in layout_inputs.iter().enumerate() {
-                        let tls_segments = layout_object_data(
-                            input,
-                            &layout.object_index_maps[obj_idx],
-                            &mut memory_cursor,
-                            true,
-                            false,
-                            is_64,
-                            None,
-                        )?;
-                        layout.object_data_layouts[obj_idx].extend(tls_segments);
-                    }
+            if let Some(script) = script {
+                for (obj_idx, input) in layout_inputs.iter().enumerate() {
+                    layout.object_data_layouts[obj_idx] =
+                        collect_object_data_layouts(input, &layout.object_index_maps[obj_idx])?;
                 }
+                layout.tls_base = 0;
+                let placement = crate::wasm_linker_script::plan_data_placement(
+                    script,
+                    &layout_inputs,
+                    &mut layout.object_data_layouts,
+                    symbol_db,
+                    &file_id_to_index,
+                    is_64,
+                )?;
+                script_symbol_values =
+                    collect_script_symbol_values(symbol_db, &placement.symbols_by_name)?;
+                layout.data_end = placement.max_lma_end;
+                memory_cursor = layout.data_end;
             } else {
-                layout.tls_base = data_start;
+                for (obj_idx, input) in layout_inputs.iter().enumerate() {
+                    layout.object_data_layouts[obj_idx] = layout_object_data(
+                        input,
+                        &layout.object_index_maps[obj_idx],
+                        &mut memory_cursor,
+                        false,
+                        shared_memory,
+                        is_64,
+                        None,
+                    )?;
+                }
+                if layout_inputs.iter().any(input_has_tls_segments) {
+                    if layout.shared_memory_tls {
+                        layout.tls_align = max_tls_alignment(&layout_inputs).value();
+                        layout.tls_base = 0;
+                        let mut tls_cursor = 0u64;
+                        for (obj_idx, input) in layout_inputs.iter().enumerate() {
+                            let tls_segments = layout_object_data(
+                                input,
+                                &layout.object_index_maps[obj_idx],
+                                &mut memory_cursor,
+                                true,
+                                false,
+                                is_64,
+                                Some(&mut tls_cursor),
+                            )?;
+                            layout.object_data_layouts[obj_idx].extend(tls_segments);
+                        }
+                        layout.tls_size = tls_cursor;
+                    } else {
+                        let tls_align = max_tls_alignment(&layout_inputs);
+                        memory_cursor =
+                            checked_align_up(tls_align, memory_cursor, "Wasm TLS base")?;
+                        layout.tls_base = memory_cursor;
+                        for (obj_idx, input) in layout_inputs.iter().enumerate() {
+                            let tls_segments = layout_object_data(
+                                input,
+                                &layout.object_index_maps[obj_idx],
+                                &mut memory_cursor,
+                                true,
+                                false,
+                                is_64,
+                                None,
+                            )?;
+                            layout.object_data_layouts[obj_idx].extend(tls_segments);
+                        }
+                    }
+                } else {
+                    layout.tls_base = data_start;
+                }
             }
             for input in &mut layout_inputs {
                 layout
@@ -6901,7 +7072,7 @@ where
         layout.data_end = memory_cursor;
         let initial_pages = ensure_memory_covers(
             &mut layout,
-            stack_size,
+            if script_mode { 0 } else { stack_size },
             stack_first,
             initial_memory,
             max_memory,
@@ -6924,6 +7095,7 @@ where
             &layout_inputs,
             symbol_db,
             &file_id_to_index,
+            &script_symbol_values,
             data_start,
             data_end,
             stack_size,
@@ -6963,6 +7135,7 @@ where
             &mut layout,
             &indices,
             got_mem,
+            &script_symbol_values,
             data_start,
             data_end,
             stack_size,
@@ -6992,7 +7165,7 @@ where
             &force_data_exports,
             "--export",
         )?;
-        fill_stack_pointer_init(&mut layout, &indices, stack_size, stack_first)?;
+        fill_stack_pointer_init(&mut layout, &indices, stack_size, stack_first, script_mode)?;
         if let Some(entry) = entry.as_ref() {
             push_export(
                 &mut layout.exports,
@@ -7071,8 +7244,9 @@ where
             got_mem,
             got_func,
             &layout_inputs,
+            symbol_db,
             symbol_db.args.common().demangle,
-        );
+        )?;
     }
     layout.target_feature_inputs = layout_inputs
         .iter()
@@ -7419,11 +7593,11 @@ fn data_segment_places(object_data_layout: &[WasmDataSegmentLayout<'_>]) -> Vec<
             by_original.resize(slot + 1, SegmentPlace::Absent);
         }
         by_original[slot] = if segment.tls_template {
-            SegmentPlace::Tls(segment.output_memory_offset)
+            SegmentPlace::Tls(segment.output_memory_vma)
         } else if segment.passive && !segment.shared_init {
             SegmentPlace::Passive
         } else {
-            SegmentPlace::Active(segment.output_memory_offset)
+            SegmentPlace::Active(segment.output_memory_vma)
         };
     }
     by_original
@@ -7576,6 +7750,7 @@ fn compute_data_addresses(
     layout_inputs: &[WasmObjectLayoutInput<'_>],
     symbol_db: &SymbolDb<'_, Wasm>,
     file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
+    script_symbol_values: &HashMap<SymbolId, u64>,
     data_start: u64,
     data_end: u64,
     stack_size: u64,
@@ -7600,6 +7775,10 @@ fn compute_data_addresses(
             let symbol_id = layout_inputs[obj_idx].symbol_id_range.offset_to_id(sym_idx);
 
             let def_id = symbol_db.definition(symbol_id);
+            if let Some(&value) = script_symbol_values.get(&def_id) {
+                data_addresses[sym_idx] = WasmDataAddress::Placed(value);
+                continue;
+            }
             let def_file_id = symbol_db.file_id_for_symbol(def_id);
 
             if let Some(&def_obj_idx) = file_id_to_index.get(&def_file_id) {
@@ -7703,6 +7882,7 @@ fn remap_wasm_index(indices: &[u32], index: u32, kind: &str) -> Result<u32> {
 impl platform::Platform for Wasm {
     const NUM_SINGLE_PART_SECTIONS: u32 = SinglePartSectionId::Count as u32;
     const NUM_BUILT_IN_REGULAR_SECTIONS: usize = 0;
+    const KEEP_RAW_LINKER_SCRIPTS: bool = true;
 
     const VERIFY_IGNORE_SECTION_IDS: &'static [OutputSectionId] =
         &[crate::output_section_id::FILE_HEADER];
@@ -7883,6 +8063,10 @@ impl platform::Platform for Wasm {
         queue: &mut crate::layout::LocalWorkQueue<Self>,
         scope: &rayon::Scope<'scope>,
     ) -> crate::error::Result {
+        if !resources.symbol_db.platform_linker_scripts.is_empty() {
+            let file_display = resources.symbol_db.file(object.file_id).to_string();
+            validate_script_input_data_segments(object.object, &file_display)?;
+        }
         object.format_specific.ensure_gc_states(object.object);
         if resources.symbol_db.args.should_gc_sections() {
             enqueue_wasm_gc_roots::<A>(object, resources, queue, scope)?;
@@ -7999,6 +8183,16 @@ impl platform::Platform for Wasm {
             .hide();
 
         for sym in <WasmLinkerSymbol as strum::IntoEnumIterator>::iter() {
+            if args.linker_script_path.is_some()
+                && matches!(
+                    sym,
+                    WasmLinkerSymbol::DataEnd
+                        | WasmLinkerSymbol::GlobalBase
+                        | WasmLinkerSymbol::HeapBase
+                )
+            {
+                continue;
+            }
             if !args.shared_memory
                 && matches!(
                     sym,
@@ -8011,6 +8205,81 @@ impl platform::Platform for Wasm {
             }
             symbols.platform_specific(sym.name(), sym).hide();
         }
+    }
+
+    fn process_linker_scripts<'data>(
+        scripts: &[crate::input_data::InputLinkerScript<'data>],
+        _output_sections: &mut crate::output_section_id::OutputSections<'data, Self>,
+        _builder: &mut crate::layout_rules::LayoutRulesBuilder<'data>,
+        args: &Self::Args,
+    ) -> crate::error::Result<Vec<crate::parsing::ProcessedLinkerScript<'data, Self>>> {
+        if scripts.is_empty() {
+            if args.linker_script_path.is_some() {
+                crate::bail!("Wasm linker script specified with -T/--script was not loaded");
+            }
+            return Ok(Vec::new());
+        }
+        if scripts.len() > 1 {
+            crate::bail!("only one linker script is supported for Wasm");
+        }
+        if args.linker_script_path.is_none() {
+            crate::bail!("Wasm linker scripts must be supplied with -T/--script");
+        }
+        if args.shared_memory {
+            crate::bail!("--shared-memory is not supported with Wasm linker scripts");
+        }
+
+        let script = &scripts[0];
+        crate::wasm_linker_script::validate(&script.script, script.input_file.filename)?;
+
+        let mut symbol_defs = Vec::new();
+        for command in &script.script.commands {
+            match command {
+                Command::SymbolDefinition { name, .. } => {
+                    symbol_defs.push(crate::parsing::InternalSymDefInfo::new(
+                        crate::parsing::SymbolPlacement::WasmScript,
+                        name,
+                    ));
+                }
+                Command::Sections(sections) => {
+                    for command in &sections.commands {
+                        match command {
+                            SectionCommand::SymbolAssignment(assignment) => {
+                                symbol_defs.push(crate::parsing::InternalSymDefInfo::new(
+                                    crate::parsing::SymbolPlacement::WasmScript,
+                                    assignment.name,
+                                ));
+                            }
+                            SectionCommand::Section(section) => {
+                                for command in &section.commands {
+                                    if let ContentsCommand::SymbolAssignment(assignment) = command {
+                                        symbol_defs.push(crate::parsing::InternalSymDefInfo::new(
+                                            crate::parsing::SymbolPlacement::WasmScript,
+                                            assignment.name,
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(vec![crate::parsing::ProcessedLinkerScript {
+            input: crate::input_data::InputRef {
+                file: script.input_file,
+                data: script.script_bytes,
+                entry: None,
+            },
+            symbol_defs,
+            memory_regions: Vec::new(),
+            program_headers: Vec::new(),
+            location_counters: Vec::new(),
+            ordered_sections: Vec::new(),
+        }])
     }
 
     fn built_in_section_infos<'data>()
@@ -8552,6 +8821,26 @@ fn enqueue_wasm_gc_roots<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
     let file = object.object;
     let num_function_imports = file.num_function_imports;
     let num_global_imports = file.num_global_imports;
+
+    if let Some(script) = resources.symbol_db.platform_linker_scripts.first() {
+        for segment_index in 0..file.num_data_segments {
+            let Some(info) = file.segment_infos.get(segment_index as usize) else {
+                continue;
+            };
+            if matches!(
+                crate::wasm_linker_script::first_match_disposition(&script.script, info.name),
+                Some(crate::wasm_linker_script::MatchDisposition::Place { must_keep: true })
+            ) {
+                enqueue_wasm_gc_unit::<A>(
+                    object,
+                    WasmGcUnit::DataSegment(segment_index),
+                    resources,
+                    queue,
+                    scope,
+                );
+            }
+        }
+    }
 
     if let Some(export_section) = file.export_section_reader()? {
         for export in export_section {
