@@ -78,6 +78,7 @@ pub use version::WildVersionInfo;
 pub(crate) mod version_script;
 pub(crate) mod wasm;
 pub(crate) mod wasm_linker_script;
+pub(crate) mod wasm_manifest;
 pub(crate) mod wasm_wasm32;
 pub(crate) mod wasm_writer;
 pub(crate) mod writable_elf;

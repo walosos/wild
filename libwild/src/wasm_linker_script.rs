@@ -1,5 +1,6 @@
 //! Validation and layout support for linker scripts in the Wasm backend.
 
+use crate::error::Context as _;
 use crate::error::Result;
 use crate::glob_match::compile_glob_pattern;
 use crate::input_data::FileId;
@@ -20,6 +21,7 @@ use crate::symbol_db::SymbolDb;
 use crate::wasm::Wasm;
 use crate::wasm::WasmDataSegmentLayout;
 use crate::wasm::WasmObjectLayoutInput;
+use crate::wasm::WasmScriptSection;
 use crate::wasm::WasmSymbolKind;
 use hashbrown::HashMap;
 use hashbrown::HashSet;
@@ -385,12 +387,14 @@ pub(crate) struct SegmentPlacement {
 pub(crate) struct WasmScriptPlacement {
     pub(crate) symbols_by_name: HashMap<Vec<u8>, u64>,
     pub(crate) max_lma_end: u64,
+    pub(crate) sections: Vec<WasmScriptSection>,
 }
 
 struct PlaceOutcome {
     symbols_by_name: HashMap<Vec<u8>, u64>,
     max_lma_end: u64,
     placements: Vec<SegmentPlacement>,
+    sections: Vec<WasmScriptSection>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -407,6 +411,7 @@ struct ScriptPlacer<'a, F> {
     current_vma: u64,
     placed_vma: HashMap<(usize, u32), u64>,
     placements: Vec<SegmentPlacement>,
+    output_sections: Vec<WasmScriptSection>,
     max_lma_end: u64,
     remaining: Vec<Option<SegmentSpec>>,
     is_64: bool,
@@ -534,6 +539,7 @@ pub(crate) fn plan_data_placement<'data>(
     Ok(WasmScriptPlacement {
         symbols_by_name: outcome.symbols_by_name,
         max_lma_end: outcome.max_lma_end,
+        sections: outcome.sections,
     })
 }
 
@@ -597,6 +603,7 @@ where
         current_vma: 0,
         placed_vma: HashMap::new(),
         placements: Vec::new(),
+        output_sections: Vec::new(),
         max_lma_end: 0,
         remaining,
         is_64,
@@ -619,6 +626,7 @@ where
         symbols_by_name: placer.symbols,
         max_lma_end: placer.max_lma_end,
         placements: placer.placements,
+        sections: placer.output_sections,
     })
 }
 
@@ -713,6 +721,7 @@ where
         let section_name = section.output_section_name.to_vec();
         self.sections
             .insert(section_name.clone(), SectionLayout { vma_start });
+        let placements_before = self.placements.len();
 
         for command in &section.commands {
             match command {
@@ -773,6 +782,13 @@ where
         check_address(self.is_64, vma_end, self.path, "output section VMA end")?;
         check_address(self.is_64, lma_end, self.path, "output section LMA end")?;
         self.max_lma_end = self.max_lma_end.max(lma_end);
+        self.output_sections.push(WasmScriptSection {
+            vma: vma_start,
+            lma: lma_start,
+            size: vma_end - vma_start,
+            segment_count: u32::try_from(self.placements.len() - placements_before)
+                .context("Wasm linker script output section has too many data segments")?,
+        });
         Ok(())
     }
 

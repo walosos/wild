@@ -96,6 +96,7 @@ enum SinglePartSectionId {
     WasmName,
     WasmTargetFeatures,
     WasmDebug,
+    WasmManifest,
 
     // Must be last.
     Count,
@@ -121,6 +122,7 @@ pub(crate) mod part_id {
     pub(crate) const WASM_TARGET_FEATURES: PartId =
         SinglePartSectionId::WasmTargetFeatures.part_id();
     pub(crate) const WASM_DEBUG: PartId = SinglePartSectionId::WasmDebug.part_id();
+    pub(crate) const WASM_MANIFEST: PartId = SinglePartSectionId::WasmManifest.part_id();
 }
 
 pub(crate) mod output_section_id {
@@ -153,6 +155,8 @@ pub(crate) mod output_section_id {
         SinglePartSectionId::WasmTargetFeatures.output_section_id();
     pub(crate) const WASM_DEBUG: OutputSectionId =
         SinglePartSectionId::WasmDebug.output_section_id();
+    pub(crate) const WASM_MANIFEST: OutputSectionId =
+        SinglePartSectionId::WasmManifest.output_section_id();
 }
 
 /// Magic bytes at the start of every Wasm module.
@@ -514,6 +518,8 @@ pub(crate) struct WasmDataSegmentLayout<'data> {
     /// Index of this segment within the object's data section.
     pub(crate) segment_index: u32,
     pub(crate) data: &'data [u8],
+    /// Alignment declared by the input segment.
+    pub(crate) alignment: Alignment,
     /// Range into the owning object's data-relocation list.
     pub(crate) reloc_range: Range<u32>,
     /// Section-payload offset of the first data byte.
@@ -1399,6 +1405,9 @@ const SECTION_DEFINITIONS: [BuiltInSectionDetails; NUM_BUILT_IN_SECTIONS] = {
     defs[osid::WASM_DEBUG.as_usize()] = BuiltInSectionDetails {
         kind: SectionKind::Primary(SectionIdentity::new(SectionName(b"WASM_DEBUG"), ())),
     };
+    defs[osid::WASM_MANIFEST.as_usize()] = BuiltInSectionDetails {
+        kind: SectionKind::Primary(SectionIdentity::new(SectionName(b"wasm-bios.manifest"), ())),
+    };
 
     defs
 };
@@ -1497,6 +1506,15 @@ impl<'data> platform::RelocationList<'data> for RelocationList<'data> {
     }
 }
 
+/// Placement of one output section from a Wasm linker script.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WasmScriptSection {
+    pub(crate) vma: u64,
+    pub(crate) lma: u64,
+    pub(crate) size: u64,
+    pub(crate) segment_count: u32,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct WasmLayout<'data> {
     pub(crate) is_64: bool,
@@ -1521,6 +1539,7 @@ pub(crate) struct WasmLayout<'data> {
     pub(crate) unsupported_output: Vec<&'static str>,
     pub(crate) object_index_maps: Vec<WasmObjectIndexMap>,
     pub(crate) object_data_layouts: Vec<Vec<WasmDataSegmentLayout<'data>>>,
+    pub(crate) script_sections: Vec<WasmScriptSection>,
     pub(crate) object_code_relocations: Vec<Vec<WasmRelocation>>,
     pub(crate) object_data_relocations: Vec<Vec<WasmRelocation>>,
     pub(crate) per_object_symbols: Vec<&'data [WasmSymbol]>,
@@ -2116,6 +2135,7 @@ fn layout_object_data<'data>(
     let mut segments = Vec::with_capacity(input.data_segments.len());
     for (filtered_idx, segment) in input.data_segments.iter().enumerate() {
         let original_index = data_segment_original_index(input, filtered_idx);
+        let alignment = data_segment_alignment(input, original_index);
         if data_segment_is_tls(input, original_index) != want_tls {
             continue;
         }
@@ -2124,8 +2144,7 @@ fn layout_object_data<'data>(
                 let output_memory_offset = if segment.data.is_empty() {
                     *tls_cursor
                 } else {
-                    let align = data_segment_alignment(input, original_index);
-                    *tls_cursor = checked_align_up(align, *tls_cursor, "Wasm TLS offset")?;
+                    *tls_cursor = checked_align_up(alignment, *tls_cursor, "Wasm TLS offset")?;
                     let output_memory_offset = *tls_cursor;
                     *tls_cursor = tls_cursor
                         .checked_add(
@@ -2143,9 +2162,11 @@ fn layout_object_data<'data>(
                         let output_memory_index =
                             remap_wasm_index(&index_map.memory_indices, memory_index, "memory")?;
                         // Linking `SegmentInfo.alignment` is a power-of-two exponent.
-                        let align = data_segment_alignment(input, original_index);
-                        *memory_cursor =
-                            checked_align_up(align, *memory_cursor, "Wasm output memory offset")?;
+                        *memory_cursor = checked_align_up(
+                            alignment,
+                            *memory_cursor,
+                            "Wasm output memory offset",
+                        )?;
                         let output_memory_offset = *memory_cursor;
                         *memory_cursor = memory_cursor
                             .checked_add(
@@ -2178,6 +2199,7 @@ fn layout_object_data<'data>(
         segments.push(WasmDataSegmentLayout {
             segment_index: original_index,
             data: segment.data,
+            alignment,
             reloc_range,
             payload_start,
             output_memory_index,
@@ -2203,6 +2225,7 @@ fn collect_object_data_layouts<'data>(
     let mut segments = Vec::with_capacity(input.data_segments.len());
     for (filtered_idx, segment) in input.data_segments.iter().enumerate() {
         let original_index = data_segment_original_index(input, filtered_idx);
+        let alignment = data_segment_alignment(input, original_index);
         ensure!(
             !data_segment_is_tls(input, original_index),
             "Wasm TLS data segment is not supported with linker scripts"
@@ -2222,6 +2245,7 @@ fn collect_object_data_layouts<'data>(
         segments.push(WasmDataSegmentLayout {
             segment_index: original_index,
             data: segment.data,
+            alignment,
             reloc_range,
             payload_start,
             output_memory_index: memory_index,
@@ -6951,6 +6975,7 @@ where
                 script_symbol_values =
                     collect_script_symbol_values(symbol_db, &placement.symbols_by_name)?;
                 layout.data_end = placement.max_lma_end;
+                layout.script_sections = placement.sections;
                 memory_cursor = layout.data_end;
             } else {
                 for (obj_idx, input) in layout_inputs.iter().enumerate() {
@@ -7283,8 +7308,12 @@ where
         layout.code_section_size = compute_code_section_size(&layout.function_bodies);
         layout.data_section_size = compute_data_section_size(&layout.object_data_layouts);
     }
-    let encoded_metadata =
-        crate::wasm_writer::encode_metadata_sections(&layout, emit_name, emit_target_features)?;
+    let encoded_metadata = crate::wasm_writer::encode_metadata_sections(
+        &layout,
+        emit_name,
+        emit_target_features,
+        symbol_db.args.emit_manifest,
+    )?;
     layout.encoded_metadata = encoded_metadata;
     Ok(layout)
 }
@@ -8161,7 +8190,8 @@ impl platform::Platform for Wasm {
             | osid::WASM_DATA
             | osid::WASM_NAME
             | osid::WASM_DEBUG
-            | osid::WASM_TARGET_FEATURES => SegmentType::Module,
+            | osid::WASM_TARGET_FEATURES
+            | osid::WASM_MANIFEST => SegmentType::Module,
             _ => SegmentType::Unused,
         };
 
@@ -8213,6 +8243,9 @@ impl platform::Platform for Wasm {
         _builder: &mut crate::layout_rules::LayoutRulesBuilder<'data>,
         args: &Self::Args,
     ) -> crate::error::Result<Vec<crate::parsing::ProcessedLinkerScript<'data, Self>>> {
+        if args.emit_manifest && scripts.is_empty() {
+            crate::bail!("--wasm-manifest requires a linker script");
+        }
         if scripts.is_empty() {
             if args.linker_script_path.is_some() {
                 crate::bail!("Wasm linker script specified with -T/--script was not loaded");
@@ -8584,6 +8617,7 @@ impl platform::Platform for Wasm {
         builder.add_section(osid::WASM_DEBUG);
         builder.add_section(osid::WASM_NAME);
         builder.add_section(osid::WASM_TARGET_FEATURES);
+        builder.add_section(osid::WASM_MANIFEST);
 
         builder.build()
     }

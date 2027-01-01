@@ -74,6 +74,8 @@ pub struct WasmArgs {
     pub(crate) keep_sections: Vec<String>,
     /// Linker script path supplied with `-T` / `--script`.
     pub(crate) linker_script_path: Option<PathBuf>,
+    /// Emit the placement manifest custom section (`--wasm-manifest`).
+    pub(crate) emit_manifest: bool,
 }
 
 impl WasmArgs {
@@ -129,6 +131,7 @@ impl Default for WasmArgs {
             strip_all: false,
             keep_sections: Vec::new(),
             linker_script_path: None,
+            emit_manifest: false,
         }
     }
 }
@@ -543,6 +546,15 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
         });
 
     parser
+        .declare()
+        .long("wasm-manifest")
+        .help("Emit the Wasm placement manifest custom section")
+        .execute(|args, _modifier_stack| {
+            args.emit_manifest = true;
+            Ok(())
+        });
+
+    parser
         .declare_with_optional_param()
         .long("import-memory")
         .help("Import the module's memory from <module>,<name> (default \"env\",\"memory\")")
@@ -666,6 +678,12 @@ mod tests {
         let mut wasm_args = WasmArgs::new().unwrap();
         Args::parse(&mut wasm_args, args.into_iter()).unwrap();
         wasm_args
+    }
+
+    #[test]
+    fn wasm_manifest_flag() {
+        assert!(!parse_args(["-o", "out.wasm"]).emit_manifest);
+        assert!(parse_args(["--wasm-manifest", "-o", "out.wasm"]).emit_manifest);
     }
 
     #[test]

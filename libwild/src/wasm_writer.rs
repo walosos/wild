@@ -35,6 +35,7 @@ use crate::wasm::output_section_id;
 use crate::wasm::reloc_is_64;
 use crate::wasm::section_id;
 use crate::wasm::wasm_symbol_name_str;
+use crate::wasm_manifest;
 use hashbrown::HashMap;
 use hashbrown::HashSet;
 use leb128::write::unsigned_len as uleb128_size;
@@ -214,6 +215,32 @@ fn relocs_in_index_range(relocs: &[WasmRelocation], range: Range<u32>) -> &[Wasm
     relocs.get(start..end).unwrap_or(&[])
 }
 
+fn apply_segment_relocs(
+    payload: &mut [u8],
+    segment: &WasmDataSegmentLayout<'_>,
+    index_map: &WasmObjectIndexMap,
+    object_relocs: &[WasmRelocation],
+    symbols: &[WasmSymbol],
+    function_table_slots: &[u32],
+    memory_base: u64,
+    tls_base: u64,
+) -> Result<()> {
+    for reloc in relocs_in_index_range(object_relocs, segment.reloc_range.clone()) {
+        apply_section_reloc(
+            index_map,
+            reloc,
+            segment.payload_start,
+            symbols,
+            function_table_slots,
+            memory_base,
+            tls_base,
+            segment.tls_template,
+            payload,
+        )?;
+    }
+    Ok(())
+}
+
 fn apply_section_reloc(
     index_map: &WasmObjectIndexMap,
     reloc: &WasmRelocation,
@@ -343,6 +370,10 @@ fn write_metadata_sections(
     copy_encoded_section(
         encoded.debug.as_ref(),
         section_buffers.get_mut(output_section_id::WASM_DEBUG),
+    )?;
+    copy_encoded_section(
+        encoded.manifest.as_ref(),
+        section_buffers.get_mut(output_section_id::WASM_MANIFEST),
     )?;
     Ok(())
 }
@@ -601,19 +632,16 @@ fn write_data_segment(
     pos += write_uleb128(&mut out[pos..], data_len);
     let payload = &mut out[pos..pos + segment.data.len()];
     payload.copy_from_slice(segment.data);
-    for reloc in relocs_in_index_range(object_relocs, segment.reloc_range.clone()) {
-        apply_section_reloc(
-            index_map,
-            reloc,
-            segment.payload_start,
-            symbols,
-            function_table_slots,
-            memory_base,
-            tls_base,
-            segment.tls_template,
-            payload,
-        )?;
-    }
+    apply_segment_relocs(
+        payload,
+        segment,
+        index_map,
+        object_relocs,
+        symbols,
+        function_table_slots,
+        memory_base,
+        tls_base,
+    )?;
     pos += segment.data.len();
 
     ensure!(
@@ -859,6 +887,7 @@ pub(crate) struct EncodedMetadata {
     name: Option<Vec<u8>>,
     target_features: Option<Vec<u8>>,
     debug: Option<Vec<u8>>,
+    manifest: Option<Vec<u8>>,
 }
 
 impl EncodedMetadata {
@@ -911,6 +940,11 @@ impl EncodedMetadata {
             self.target_features.as_ref(),
         );
         add_encoded_section_size(sizes, crate::wasm::part_id::WASM_DEBUG, self.debug.as_ref());
+        add_encoded_section_size(
+            sizes,
+            crate::wasm::part_id::WASM_MANIFEST,
+            self.manifest.as_ref(),
+        );
     }
 }
 
@@ -928,6 +962,7 @@ pub(crate) fn encode_metadata_sections(
     layout: &WasmLayout<'_>,
     emit_name: bool,
     emit_target_features: bool,
+    emit_manifest: bool,
 ) -> Result<EncodedMetadata> {
     timing_phase!("Encode Wasm metadata sections");
     let mut encoded = EncodedMetadata::default();
@@ -1013,6 +1048,13 @@ pub(crate) fn encode_metadata_sections(
     }
 
     {
+        timing_phase!("Encode Wasm manifest section");
+        if emit_manifest {
+            encoded.manifest = build_manifest_section(layout)?;
+        }
+    }
+
+    {
         timing_phase!("Encode Wasm data count section");
         // Validators reject `memory.init` / `data.drop` without this section. A remaining
         // passive segment emits it too.
@@ -1038,6 +1080,89 @@ pub(crate) fn encode_metadata_sections(
     }
 
     Ok(encoded)
+}
+
+fn build_manifest_section(layout: &WasmLayout<'_>) -> Result<Option<Vec<u8>>> {
+    let object_index_maps = &layout.object_index_maps;
+    let object_data_relocations = &layout.object_data_relocations;
+    let per_object_symbols = &layout.per_object_symbols;
+    let function_table_slots = &layout.function_table_slots;
+    let memory_base = layout.memory_base;
+    let tls_base = layout.tls_base;
+    let mut entries = Vec::new();
+    let mut output_segment_index = 0u32;
+
+    for (obj_idx, layouts) in layout.object_data_layouts.iter().enumerate() {
+        let index_map = object_index_maps
+            .get(obj_idx)
+            .context("Wasm manifest is missing an object index map")?;
+        let object_relocs = object_data_relocations
+            .get(obj_idx)
+            .map_or(&[][..], Vec::as_slice);
+        let symbols = *per_object_symbols
+            .get(obj_idx)
+            .context("Wasm manifest is missing object symbols")?;
+
+        for segment in layouts {
+            let data_segment = output_segment_index;
+            output_segment_index = output_segment_index
+                .checked_add(1)
+                .context("Wasm data segment count overflow")?;
+            if segment.data.is_empty() {
+                continue;
+            }
+            let mut payload = segment.data.to_vec();
+            apply_segment_relocs(
+                &mut payload,
+                segment,
+                index_map,
+                object_relocs,
+                symbols,
+                function_table_slots,
+                memory_base,
+                tls_base,
+            )?;
+            let is_zero = payload.iter().all(|&byte| byte == 0);
+            entries.push(wasm_manifest::ManifestEntry {
+                vma: segment.output_memory_vma,
+                lma: segment.output_memory_offset,
+                size: segment.data.len() as u64,
+                align: segment.alignment.value(),
+                data_segment: if is_zero {
+                    wasm_manifest::NO_DATA_SEGMENT
+                } else {
+                    data_segment
+                },
+                kind: if is_zero {
+                    wasm_manifest::KIND_ZERO
+                } else {
+                    wasm_manifest::KIND_COPY
+                },
+                flags: 0,
+            });
+        }
+    }
+
+    for section in &layout.script_sections {
+        if section.segment_count == 0 && section.size > 0 {
+            entries.push(wasm_manifest::ManifestEntry {
+                vma: section.vma,
+                lma: section.lma,
+                size: section.size,
+                align: 1,
+                data_segment: wasm_manifest::NO_DATA_SEGMENT,
+                kind: wasm_manifest::KIND_RESERVE,
+                flags: 0,
+            });
+        }
+    }
+
+    let data = wasm_manifest::encode(&entries)?;
+    let section = wasm_encoder::CustomSection {
+        name: wasm_manifest::MANIFEST_SECTION_NAME.into(),
+        data: data.as_slice().into(),
+    };
+    Ok(Some(encode_wasm_section(&section)))
 }
 
 fn build_debug_section(sections: &[DebugSectionInput<'_>]) -> Result<Option<Vec<u8>>> {
