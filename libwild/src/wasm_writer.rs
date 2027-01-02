@@ -23,6 +23,7 @@ use crate::wasm::WasmGotMemSource;
 use crate::wasm::WasmInputTargetFeature;
 use crate::wasm::WasmLayout;
 use crate::wasm::WasmObjectIndexMap;
+use crate::wasm::WasmPassivePlan;
 use crate::wasm::WasmRelocation;
 use crate::wasm::WasmSymbol;
 use crate::wasm::WasmSymbolKind;
@@ -215,7 +216,7 @@ fn relocs_in_index_range(relocs: &[WasmRelocation], range: Range<u32>) -> &[Wasm
     relocs.get(start..end).unwrap_or(&[])
 }
 
-fn apply_segment_relocs(
+pub(crate) fn apply_segment_relocs(
     payload: &mut [u8],
     segment: &WasmDataSegmentLayout<'_>,
     index_map: &WasmObjectIndexMap,
@@ -501,6 +502,9 @@ fn write_code_section(wasm_layout: &WasmLayout<'_>, out: &mut [u8]) -> Result<()
 }
 
 fn write_data_section(wasm_layout: &WasmLayout<'_>, out: &mut [u8]) -> Result<()> {
+    if let Some(plan) = &wasm_layout.passive_plan {
+        return write_passive_data_section(plan, out);
+    }
     let object_data_layouts = &wasm_layout.object_data_layouts;
     let segment_count: u32 = object_data_layouts
         .iter()
@@ -592,6 +596,91 @@ fn write_data_section(wasm_layout: &WasmLayout<'_>, out: &mut [u8]) -> Result<()
             })?;
     }
 
+    Ok(())
+}
+
+fn write_passive_data_section(plan: &WasmPassivePlan, out: &mut [u8]) -> Result<()> {
+    if plan.segments.is_empty() {
+        ensure!(
+            out.is_empty(),
+            "Wasm data section buffer is {} bytes but no segments to write",
+            out.len()
+        );
+        return Ok(());
+    }
+    ensure!(
+        out.len() as u64 == plan.data_section_size,
+        "Wasm passive data section buffer size {} != planned {}",
+        out.len(),
+        plan.data_section_size
+    );
+
+    let segment_count =
+        u32::try_from(plan.segments.len()).context("Wasm passive data segment count overflow")?;
+    let mut segments_total = 0u64;
+    for segment in &plan.segments {
+        let len = u64::try_from(segment.len()).context("Wasm passive data segment too large")?;
+        let encoded = 1u64
+            .checked_add(uleb128_size(len) as u64)
+            .and_then(|size| size.checked_add(len))
+            .context("Wasm passive data section size overflow")?;
+        segments_total = segments_total
+            .checked_add(encoded)
+            .context("Wasm passive data section size overflow")?;
+    }
+    let payload_size = (uleb128_size(u64::from(segment_count)) as u64)
+        .checked_add(segments_total)
+        .context("Wasm passive data section size overflow")?;
+
+    let mut pos = 0;
+    out[pos] = section_id::DATA;
+    pos += 1;
+    pos += write_uleb128(&mut out[pos..], payload_size);
+    pos += write_uleb128(&mut out[pos..], u64::from(segment_count));
+    let segments_region_start = pos;
+
+    let mut segment_slots: Vec<(&mut [u8], &[u8])> = Vec::with_capacity(plan.segments.len());
+    {
+        verbose_timing_phase!("Split Wasm passive data segment slots");
+        let mut rest = &mut out[segments_region_start..];
+        for segment in &plan.segments {
+            let data: &[u8] = segment;
+            let slot_len = 1usize
+                .checked_add(uleb128_size(data.len() as u64))
+                .and_then(|size| size.checked_add(data.len()))
+                .context("Wasm passive data segment size overflow")?;
+            ensure!(
+                rest.len() >= slot_len,
+                "Wasm passive data segment slot overflow (need {slot_len}, have {})",
+                rest.len()
+            );
+            let (slot, next) = rest.split_at_mut(slot_len);
+            segment_slots.push((slot, data));
+            rest = next;
+        }
+        ensure!(
+            rest.is_empty(),
+            "Wasm passive data section has {} trailing unused bytes after segment slots",
+            rest.len()
+        );
+    }
+
+    segment_slots
+        .into_par_iter()
+        .try_for_each(|(slot, data)| -> Result<()> {
+            let mut pos = 0;
+            slot[pos] = 0x01;
+            pos += 1;
+            pos += write_uleb128(&mut slot[pos..], data.len() as u64);
+            slot[pos..pos + data.len()].copy_from_slice(data);
+            pos += data.len();
+            ensure!(
+                pos == slot.len(),
+                "Wasm passive data segment wrote {pos} bytes but buffer is {} bytes",
+                slot.len()
+            );
+            Ok(())
+        })?;
     Ok(())
 }
 
@@ -1056,12 +1145,21 @@ pub(crate) fn encode_metadata_sections(
 
     {
         timing_phase!("Encode Wasm data count section");
+        let (count, has_passive) = if let Some(plan) = &layout.passive_plan {
+            (
+                u32::try_from(plan.segments.len())
+                    .context("Wasm passive data segment count overflow")?,
+                !plan.segments.is_empty(),
+            )
+        } else {
+            (
+                output_data_segment_count(&layout.object_data_layouts),
+                output_data_has_passive(&layout.object_data_layouts),
+            )
+        };
         // Validators reject `memory.init` / `data.drop` without this section. A remaining
         // passive segment emits it too.
-        if layout.code_references_data_segment
-            || output_data_has_passive(&layout.object_data_layouts)
-        {
-            let count = output_data_segment_count(&layout.object_data_layouts);
+        if layout.code_references_data_segment || has_passive {
             encoded.data_count = Some(encode_wasm_section(&wasm_encoder::DataCountSection {
                 count,
             }));
@@ -1083,6 +1181,14 @@ pub(crate) fn encode_metadata_sections(
 }
 
 fn build_manifest_section(layout: &WasmLayout<'_>) -> Result<Option<Vec<u8>>> {
+    if let Some(plan) = &layout.passive_plan {
+        let data = wasm_manifest::encode(&plan.entries)?;
+        let section = wasm_encoder::CustomSection {
+            name: wasm_manifest::MANIFEST_SECTION_NAME.into(),
+            data: data.as_slice().into(),
+        };
+        return Ok(Some(encode_wasm_section(&section)));
+    }
     let object_index_maps = &layout.object_index_maps;
     let object_data_relocations = &layout.object_data_relocations;
     let per_object_symbols = &layout.per_object_symbols;
@@ -1128,6 +1234,7 @@ fn build_manifest_section(layout: &WasmLayout<'_>) -> Result<Option<Vec<u8>>> {
                 lma: segment.output_memory_offset,
                 size: segment.data.len() as u64,
                 align: segment.alignment.value(),
+                data_offset: 0,
                 data_segment: if is_zero {
                     wasm_manifest::NO_DATA_SEGMENT
                 } else {
@@ -1150,6 +1257,7 @@ fn build_manifest_section(layout: &WasmLayout<'_>) -> Result<Option<Vec<u8>>> {
                 lma: section.lma,
                 size: section.size,
                 align: 1,
+                data_offset: 0,
                 data_segment: wasm_manifest::NO_DATA_SEGMENT,
                 kind: wasm_manifest::KIND_RESERVE,
                 flags: 0,

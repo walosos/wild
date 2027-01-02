@@ -534,6 +534,10 @@ pub(crate) struct WasmDataSegmentLayout<'data> {
     pub(crate) encoded_output_size: u32,
     /// Passive segments are not placed in linear memory.
     pub(crate) passive: bool,
+    /// Linker-script output section index for a passively planned segment.
+    pub(crate) script_section_index: Option<u32>,
+    /// Placement order within the linker-script output section.
+    pub(crate) script_order: u32,
     /// Shared-memory TLS initialization image.
     pub(crate) tls_template: bool,
     /// Ordinary data kept passive so another shared-memory instance does not reapply it.
@@ -1516,6 +1520,25 @@ pub(crate) struct WasmScriptSection {
 }
 
 #[derive(Debug, Default)]
+pub(crate) struct WasmPassivePlan {
+    /// Relocated payloads, one per emitted passive data segment, in output order.
+    pub(crate) segments: Vec<Vec<u8>>,
+    /// Manifest entries in output-section/placement order.
+    pub(crate) entries: Vec<crate::wasm_manifest::ManifestEntry>,
+    /// Total data-section size including the section envelope; 0 when empty.
+    pub(crate) data_section_size: u64,
+}
+
+struct PassiveSegmentInput {
+    section_index: u32,
+    order: u32,
+    vma: u64,
+    lma: u64,
+    alignment: u64,
+    payload: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct WasmLayout<'data> {
     pub(crate) is_64: bool,
     pub(crate) output_types: Vec<wasmparser::FuncType>,
@@ -1540,6 +1563,7 @@ pub(crate) struct WasmLayout<'data> {
     pub(crate) object_index_maps: Vec<WasmObjectIndexMap>,
     pub(crate) object_data_layouts: Vec<Vec<WasmDataSegmentLayout<'data>>>,
     pub(crate) script_sections: Vec<WasmScriptSection>,
+    pub(crate) passive_plan: Option<WasmPassivePlan>,
     pub(crate) object_code_relocations: Vec<Vec<WasmRelocation>>,
     pub(crate) object_data_relocations: Vec<Vec<WasmRelocation>>,
     pub(crate) per_object_symbols: Vec<&'data [WasmSymbol]>,
@@ -2207,6 +2231,8 @@ fn layout_object_data<'data>(
             output_memory_vma: output_memory_offset,
             encoded_output_size,
             passive,
+            script_section_index: None,
+            script_order: 0,
             tls_template,
             shared_init,
         });
@@ -2253,6 +2279,8 @@ fn collect_object_data_layouts<'data>(
             output_memory_vma: 0,
             encoded_output_size: 0,
             passive: false,
+            script_section_index: None,
+            script_order: 0,
             tls_template: false,
             shared_init: false,
         });
@@ -2310,6 +2338,72 @@ struct DataIndexImm {
     offset: usize,
     len: usize,
     index: u32,
+}
+
+macro_rules! memory_use_in_args {
+    () => {
+        false
+    };
+    (memarg $(, $rest:ident)*) => {
+        true
+    };
+    (mem $(, $rest:ident)*) => {
+        true
+    };
+    (dst_mem $(, $rest:ident)*) => {
+        true
+    };
+    ($_first:ident $(, $rest:ident)*) => {
+        memory_use_in_args!($($rest),*)
+    };
+}
+
+macro_rules! define_memory_use_visitor {
+    ($(@$proposal:ident $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident ($($ann:tt)*))*) => {
+        $(
+            #[allow(unused_variables)]
+            fn $visit(&mut self $(, $($arg: $argty),*)?) -> bool {
+                memory_use_in_args!($($($arg),*)?)
+            }
+        )*
+    };
+}
+
+struct MemoryUseVisitor;
+
+impl<'a> wasmparser::VisitOperator<'a> for MemoryUseVisitor {
+    type Output = bool;
+
+    wasmparser::for_each_visit_operator!(define_memory_use_visitor);
+
+    fn simd_visitor(
+        &mut self,
+    ) -> Option<&mut dyn wasmparser::VisitSimdOperator<'a, Output = Self::Output>> {
+        Some(self)
+    }
+}
+
+impl<'a> wasmparser::VisitSimdOperator<'a> for MemoryUseVisitor {
+    wasmparser::for_each_visit_simd_operator!(define_memory_use_visitor);
+}
+
+fn function_uses_memory(body: &[u8]) -> Result<bool> {
+    let reader = BinaryReader::new(body, 0);
+    let mut ops = wasmparser::FunctionBody::new(reader)
+        .get_operators_reader()
+        .map_err(crate::error::Error::from)
+        .context("failed to parse Wasm function body")?;
+    let mut visitor = MemoryUseVisitor;
+    while !ops.eof() {
+        if ops
+            .visit_operator(&mut visitor)
+            .map_err(crate::error::Error::from)
+            .context("failed to parse Wasm function body")?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `memory.init` and `data.drop` carry a data-segment index immediate. No relocation type names it.
@@ -2489,7 +2583,171 @@ fn remap_data_segment_immediates(
     Ok(referenced)
 }
 
-fn compute_data_section_size(object_data_layouts: &[Vec<WasmDataSegmentLayout<'_>>]) -> u64 {
+fn build_passive_plan(
+    sections: &[WasmScriptSection],
+    mut inputs: Vec<PassiveSegmentInput>,
+) -> Result<WasmPassivePlan> {
+    inputs.sort_by_key(|input| (input.section_index, input.order));
+    if let Some(input) = inputs
+        .iter()
+        .find(|input| input.section_index as usize >= sections.len())
+    {
+        bail!(
+            "Wasm passive segment references output section index {} but only {} output sections exist",
+            input.section_index,
+            sections.len()
+        );
+    }
+
+    let mut plan = WasmPassivePlan::default();
+    let mut input_cursor = 0usize;
+    for (section_index, section) in sections.iter().enumerate() {
+        let section_start = input_cursor;
+        while input_cursor < inputs.len()
+            && inputs[input_cursor].section_index as usize == section_index
+        {
+            input_cursor += 1;
+        }
+
+        let mut section_buffer: Option<Vec<u8>> = None;
+        let mut segment_index: Option<u32> = None;
+        for input in &inputs[section_start..input_cursor] {
+            if input.payload.is_empty() {
+                continue;
+            }
+            let size = u64::try_from(input.payload.len())
+                .context("Wasm passive data segment too large")?;
+            if input.payload.iter().all(|&byte| byte == 0) {
+                plan.entries.push(crate::wasm_manifest::ManifestEntry {
+                    vma: input.vma,
+                    lma: input.lma,
+                    size,
+                    align: input.alignment,
+                    data_offset: 0,
+                    data_segment: crate::wasm_manifest::NO_DATA_SEGMENT,
+                    kind: crate::wasm_manifest::KIND_ZERO,
+                    flags: 0,
+                });
+                continue;
+            }
+
+            let data_segment = if let Some(index) = segment_index {
+                index
+            } else {
+                let index = u32::try_from(plan.segments.len())
+                    .context("Wasm passive data segment count overflow")?;
+                segment_index = Some(index);
+                section_buffer = Some(Vec::new());
+                index
+            };
+            let buffer = section_buffer
+                .as_mut()
+                .expect("section buffer starts with its segment index");
+            let data_offset =
+                u64::try_from(buffer.len()).context("Wasm passive data segment offset overflow")?;
+            plan.entries.push(crate::wasm_manifest::ManifestEntry {
+                vma: input.vma,
+                lma: input.lma,
+                size,
+                align: input.alignment,
+                data_offset,
+                data_segment,
+                kind: crate::wasm_manifest::KIND_COPY,
+                flags: 0,
+            });
+            buffer.extend_from_slice(&input.payload);
+        }
+
+        if let Some(buffer) = section_buffer {
+            plan.segments.push(buffer);
+        } else if section.segment_count == 0 && section.size > 0 {
+            plan.entries.push(crate::wasm_manifest::ManifestEntry {
+                vma: section.vma,
+                lma: section.lma,
+                size: section.size,
+                align: 1,
+                data_offset: 0,
+                data_segment: crate::wasm_manifest::NO_DATA_SEGMENT,
+                kind: crate::wasm_manifest::KIND_RESERVE,
+                flags: 0,
+            });
+        }
+    }
+
+    if !plan.segments.is_empty() {
+        let segment_count = u32::try_from(plan.segments.len())
+            .context("Wasm passive data segment count overflow")?;
+        let count_leb_size = uleb128_size(u64::from(segment_count)) as u64;
+        let mut segments_total = 0u64;
+        for segment in &plan.segments {
+            let encoded = output_data_segment_encoded_size(segment.len(), 0, 0, false, true)?;
+            segments_total = segments_total
+                .checked_add(u64::from(encoded))
+                .context("Wasm passive data section size overflow")?;
+        }
+        let payload_size = count_leb_size
+            .checked_add(segments_total)
+            .context("Wasm passive data section size overflow")?;
+        let payload_size_leb_size = uleb128_size(payload_size) as u64;
+        plan.data_section_size = 1u64
+            .checked_add(payload_size_leb_size)
+            .and_then(|size| size.checked_add(payload_size))
+            .context("Wasm passive data section size overflow")?;
+    }
+
+    Ok(plan)
+}
+
+fn build_layout_passive_plan(layout: &mut WasmLayout<'_>) -> Result<()> {
+    let mut inputs = Vec::new();
+    for (obj_idx, segments) in layout.object_data_layouts.iter().enumerate() {
+        let index_map = layout
+            .object_index_maps
+            .get(obj_idx)
+            .context("Wasm passive plan is missing an object index map")?;
+        let object_relocs = layout
+            .object_data_relocations
+            .get(obj_idx)
+            .map_or(&[][..], Vec::as_slice);
+        let symbols = *layout
+            .per_object_symbols
+            .get(obj_idx)
+            .context("Wasm passive plan is missing object symbols")?;
+        for segment in segments {
+            let Some(section_index) = segment.script_section_index else {
+                continue;
+            };
+            let mut payload = segment.data.to_vec();
+            crate::wasm_writer::apply_segment_relocs(
+                &mut payload,
+                segment,
+                index_map,
+                object_relocs,
+                symbols,
+                &layout.function_table_slots,
+                layout.memory_base,
+                layout.tls_base,
+            )?;
+            inputs.push(PassiveSegmentInput {
+                section_index,
+                order: segment.script_order,
+                vma: segment.output_memory_vma,
+                lma: segment.output_memory_offset,
+                alignment: segment.alignment.value(),
+                payload,
+            });
+        }
+    }
+    let plan = build_passive_plan(&layout.script_sections, inputs)?;
+    layout.passive_plan = Some(plan);
+    Ok(())
+}
+
+fn compute_data_section_size(layout: &WasmLayout<'_>) -> u64 {
+    if let Some(plan) = &layout.passive_plan {
+        return plan.data_section_size;
+    }
+    let object_data_layouts = &layout.object_data_layouts;
     let segment_count = output_data_segment_count(object_data_layouts);
     if segment_count == 0 {
         return 0;
@@ -5844,6 +6102,7 @@ const WASM32_MAX_INITIAL_MEMORY_BYTES: u64 = WASM32_ADDRESS_SPACE_BYTES - wasm_p
 
 fn ensure_memory_covers(
     layout: &mut WasmLayout<'_>,
+    required_data_end: u64,
     stack_size: u64,
     stack_first: bool,
     initial_memory: Option<u64>,
@@ -5852,9 +6111,9 @@ fn ensure_memory_covers(
 ) -> Result<u64> {
     let page = wasm_page_size();
     let is_64 = layout.is_64;
-    let mut bytes_needed = layout.data_end.max(layout.memory_base);
+    let mut bytes_needed = required_data_end.max(layout.memory_base);
     if !stack_first && stack_size > 0 {
-        bytes_needed = bytes_needed.max(stack_high_after_data(layout.data_end, stack_size)?);
+        bytes_needed = bytes_needed.max(stack_high_after_data(required_data_end, stack_size)?);
     }
 
     if let Some(requested) = initial_memory {
@@ -7049,6 +7308,23 @@ where
         )?;
     }
 
+    if symbol_db.args.passive_segments && layout.code_references_data_segment {
+        bail!("Wasm passive-segment mode does not support memory.init or data.drop");
+    }
+    if symbol_db.args.passive_no_memory {
+        for body in &layout.function_bodies {
+            if function_uses_memory(&body.bytes)? {
+                let input = layout_inputs
+                    .get(body.object_index)
+                    .context("Wasm function body references an unknown object")?;
+                bail!(
+                    "Wasm --wasm-passive-no-memory is incompatible with input memory declaration in `{}`: live code uses linear memory",
+                    symbol_db.file(input.file_id)
+                );
+            }
+        }
+    }
+
     let init_function_calls =
         collect_sorted_init_function_calls(&layout_inputs, &layout.object_index_maps)?;
     let call_ctors_body = indices
@@ -7077,8 +7353,9 @@ where
             None
         };
 
-        // wasm-ld always defines a linear memory for executables.
-        if layout.memories.is_empty() {
+        let passive_no_memory = symbol_db.args.passive_no_memory;
+        if !passive_no_memory && layout.memories.is_empty() {
+            // wasm-ld always defines a linear memory for executables.
             layout.memories.push(linker_output_memory_type(
                 &layout_inputs,
                 shared_memory,
@@ -7089,29 +7366,64 @@ where
         // Input objects may export their own memory. We publish at most one, under our own name,
         // so inherited exports always go, whatever the flags.
         strip_memory_exports(&mut layout.exports);
-        // Exported by default; --import-memory suppresses that unless --export-memory is passed.
-        if import_memory.is_none() || export_memory.is_some() {
-            push_memory_export(&mut layout.exports, symbol_db.args.memory_export_name());
+        if !passive_no_memory {
+            // Exported by default; --import-memory suppresses that unless --export-memory is
+            // passed.
+            if import_memory.is_none() || export_memory.is_some() {
+                push_memory_export(&mut layout.exports, symbol_db.args.memory_export_name());
+            }
         }
 
         layout.data_end = memory_cursor;
-        let initial_pages = ensure_memory_covers(
-            &mut layout,
-            if script_mode { 0 } else { stack_size },
-            stack_first,
-            initial_memory,
-            max_memory,
-            shared_memory,
-        )?;
-        // wasm-ld only defines `__heap_end` when linear memory exists (end of `memory.initial`).
-        let heap_end = if layout.memories.is_empty() {
+        let heap_end = if passive_no_memory {
+            ensure!(
+                layout.memories.is_empty(),
+                "Wasm --wasm-passive-no-memory must not define linear memory"
+            );
+            ensure!(
+                !layout
+                    .imports
+                    .iter()
+                    .any(|import| matches!(import.entity, OutputImportEntity::Memory(_))),
+                "Wasm --wasm-passive-no-memory must not import linear memory"
+            );
             None
         } else {
-            Some(heap_end_from_initial_pages(initial_pages)?)
+            let required_data_end = if symbol_db.args.passive_segments {
+                layout
+                    .script_sections
+                    .iter()
+                    .try_fold(0u64, |max, section| -> Result<u64> {
+                        let end = section
+                            .vma
+                            .checked_add(section.size)
+                            .context("Wasm output section VMA end overflow")?;
+                        Ok(max.max(end))
+                    })?
+            } else {
+                layout.data_end
+            };
+            let initial_pages = ensure_memory_covers(
+                &mut layout,
+                required_data_end,
+                if script_mode { 0 } else { stack_size },
+                stack_first,
+                initial_memory,
+                max_memory,
+                shared_memory,
+            )?;
+            // wasm-ld only defines `__heap_end` when linear memory exists (end of
+            // `memory.initial`).
+            let heap_end = if layout.memories.is_empty() {
+                None
+            } else {
+                Some(heap_end_from_initial_pages(initial_pages)?)
+            };
+            if let Some((module, name)) = import_memory {
+                import_output_memory(&mut layout, module, name);
+            }
+            heap_end
         };
-        if let Some((module, name)) = import_memory {
-            import_output_memory(&mut layout, module, name);
-        }
         let data_end = layout.data_end;
         compute_data_addresses(
             &mut layout.object_index_maps,
@@ -7303,10 +7615,13 @@ where
             })
             .collect();
     }
+    if symbol_db.args.passive_segments {
+        build_layout_passive_plan(&mut layout)?;
+    }
     {
         timing_phase!("Compute Wasm code/data section sizes");
         layout.code_section_size = compute_code_section_size(&layout.function_bodies);
-        layout.data_section_size = compute_data_section_size(&layout.object_data_layouts);
+        layout.data_section_size = compute_data_section_size(&layout);
     }
     let encoded_metadata = crate::wasm_writer::encode_metadata_sections(
         &layout,
@@ -8243,6 +8558,30 @@ impl platform::Platform for Wasm {
         _builder: &mut crate::layout_rules::LayoutRulesBuilder<'data>,
         args: &Self::Args,
     ) -> crate::error::Result<Vec<crate::parsing::ProcessedLinkerScript<'data, Self>>> {
+        if args.passive_no_memory && !args.passive_segments {
+            crate::bail!("--wasm-passive-no-memory requires --wasm-passive-segments");
+        }
+        if args.passive_segments && scripts.is_empty() {
+            crate::bail!("--wasm-passive-segments requires a linker script");
+        }
+        if args.passive_no_memory {
+            let conflicting_option = if args.import_memory.is_some() {
+                Some("--import-memory")
+            } else if args.export_memory.is_some() {
+                Some("--export-memory")
+            } else if args.initial_memory.is_some() {
+                Some("--initial-memory")
+            } else if args.max_memory.is_some() {
+                Some("--max-memory")
+            } else if args.shared_memory {
+                Some("--shared-memory")
+            } else {
+                None
+            };
+            if let Some(option) = conflicting_option {
+                crate::bail!("--wasm-passive-no-memory cannot be combined with {option}");
+            }
+        }
         if args.emit_manifest && scripts.is_empty() {
             crate::bail!("--wasm-manifest requires a linker script");
         }
@@ -9658,15 +9997,31 @@ mod tests {
             ..Default::default()
         };
 
-        let pages =
-            ensure_memory_covers(&mut layout, DEFAULT_STACK_SIZE, true, None, None, false).unwrap();
+        let pages = ensure_memory_covers(
+            &mut layout,
+            data_end,
+            DEFAULT_STACK_SIZE,
+            true,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(pages, 1);
         assert_eq!(layout.memories[0].initial, 1);
         assert_eq!(layout.memories[0].maximum, None);
         assert!(!layout.memories[0].shared);
 
-        let pages = ensure_memory_covers(&mut layout, DEFAULT_STACK_SIZE, false, None, None, false)
-            .unwrap();
+        let pages = ensure_memory_covers(
+            &mut layout,
+            data_end,
+            DEFAULT_STACK_SIZE,
+            false,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         let expected_pages = (data_end + DEFAULT_STACK_SIZE)
             .div_ceil(wasm_page_size())
             .max(1);
@@ -9858,5 +10213,139 @@ mod tests {
         assert!(
             detect_object_is_64(&file, &[], &[], &[table32_import, table64_import[0]]).is_err()
         );
+    }
+
+    #[test]
+    fn passive_plan_groups_by_output_section() {
+        let sections = [
+            WasmScriptSection {
+                vma: 0x1000,
+                lma: 0x2000,
+                size: 8,
+                segment_count: 2,
+            },
+            WasmScriptSection {
+                vma: 0x3000,
+                lma: 0x3000,
+                size: 4,
+                segment_count: 1,
+            },
+        ];
+        let inputs = vec![
+            PassiveSegmentInput {
+                section_index: 1,
+                order: 4,
+                vma: 0x3000,
+                lma: 0x3000,
+                alignment: 4,
+                payload: vec![0xaa, 0xbb, 0xcc, 0xdd],
+            },
+            PassiveSegmentInput {
+                section_index: 0,
+                order: 2,
+                vma: 0x1004,
+                lma: 0x2004,
+                alignment: 4,
+                payload: vec![5, 6, 7, 8],
+            },
+            PassiveSegmentInput {
+                section_index: 0,
+                order: 1,
+                vma: 0x1000,
+                lma: 0x2000,
+                alignment: 4,
+                payload: vec![1, 2, 3, 4],
+            },
+        ];
+        let plan = build_passive_plan(&sections, inputs).unwrap();
+        assert_eq!(
+            plan.segments,
+            vec![vec![1, 2, 3, 4, 5, 6, 7, 8], vec![0xaa, 0xbb, 0xcc, 0xdd]]
+        );
+        assert_eq!(plan.entries.len(), 3);
+        for (entry, (vma, offset, data_segment)) in
+            plan.entries
+                .iter()
+                .zip([(0x1000, 0, 0), (0x1004, 4, 0), (0x3000, 0, 1)])
+        {
+            assert_eq!(entry.kind, crate::wasm_manifest::KIND_COPY);
+            assert_eq!(entry.vma, vma);
+            assert_eq!(entry.data_offset, offset);
+            assert_eq!(entry.data_segment, data_segment);
+        }
+        assert_eq!(plan.data_section_size, 19);
+    }
+
+    #[test]
+    fn passive_plan_omits_zero_payloads() {
+        let sections = [
+            WasmScriptSection {
+                vma: 0x1000,
+                lma: 0x1000,
+                size: 8,
+                segment_count: 2,
+            },
+            WasmScriptSection {
+                vma: 0x2000,
+                lma: 0x2000,
+                size: 4,
+                segment_count: 1,
+            },
+            WasmScriptSection {
+                vma: 0x4000,
+                lma: 0x5000,
+                size: 16,
+                segment_count: 0,
+            },
+        ];
+        let inputs = vec![
+            PassiveSegmentInput {
+                section_index: 0,
+                order: 2,
+                vma: 0x1004,
+                lma: 0x1004,
+                alignment: 4,
+                payload: vec![9, 8, 7, 6],
+            },
+            PassiveSegmentInput {
+                section_index: 0,
+                order: 1,
+                vma: 0x1000,
+                lma: 0x1000,
+                alignment: 4,
+                payload: vec![0; 4],
+            },
+            PassiveSegmentInput {
+                section_index: 1,
+                order: 1,
+                vma: 0x2000,
+                lma: 0x2000,
+                alignment: 4,
+                payload: vec![0; 4],
+            },
+        ];
+        let plan = build_passive_plan(&sections, inputs).unwrap();
+        assert_eq!(plan.segments, vec![vec![9, 8, 7, 6]]);
+        assert_eq!(plan.entries.len(), 4);
+        assert_eq!(plan.entries[0].kind, crate::wasm_manifest::KIND_ZERO);
+        assert_eq!(
+            plan.entries[0].data_segment,
+            crate::wasm_manifest::NO_DATA_SEGMENT
+        );
+        assert_eq!(plan.entries[0].data_offset, 0);
+        assert_eq!(plan.entries[1].kind, crate::wasm_manifest::KIND_COPY);
+        assert_eq!(plan.entries[1].vma, 0x1004);
+        assert_eq!(plan.entries[1].data_segment, 0);
+        assert_eq!(plan.entries[1].data_offset, 0);
+        assert_eq!(plan.entries[2].kind, crate::wasm_manifest::KIND_ZERO);
+        assert_eq!(
+            plan.entries[2].data_segment,
+            crate::wasm_manifest::NO_DATA_SEGMENT
+        );
+        assert_eq!(plan.entries[3].kind, crate::wasm_manifest::KIND_RESERVE);
+        assert_eq!(plan.entries[3].vma, 0x4000);
+        assert_eq!(plan.entries[3].lma, 0x5000);
+        assert_eq!(plan.entries[3].size, 16);
+        assert_eq!(plan.data_section_size, 9);
     }
 }

@@ -382,6 +382,8 @@ pub(crate) struct SegmentPlacement {
     layout_index: usize,
     vma: u64,
     lma: u64,
+    section_index: u32,
+    order: u32,
 }
 
 pub(crate) struct WasmScriptPlacement {
@@ -411,6 +413,7 @@ struct ScriptPlacer<'a, F> {
     current_vma: u64,
     placed_vma: HashMap<(usize, u32), u64>,
     placements: Vec<SegmentPlacement>,
+    next_order: u32,
     output_sections: Vec<WasmScriptSection>,
     max_lma_end: u64,
     remaining: Vec<Option<SegmentSpec>>,
@@ -513,6 +516,8 @@ pub(crate) fn plan_data_placement<'data>(
         let layout = &mut object_data_layouts[placement.object_index][placement.layout_index];
         layout.output_memory_offset = placement.lma;
         layout.output_memory_vma = placement.vma;
+        layout.script_section_index = Some(placement.section_index);
+        layout.script_order = placement.order;
         layout.encoded_output_size = crate::wasm::output_data_segment_encoded_size(
             layout.data.len(),
             placement.lma,
@@ -603,6 +608,7 @@ where
         current_vma: 0,
         placed_vma: HashMap::new(),
         placements: Vec::new(),
+        next_order: 0,
         output_sections: Vec::new(),
         max_lma_end: 0,
         remaining,
@@ -722,11 +728,13 @@ where
         self.sections
             .insert(section_name.clone(), SectionLayout { vma_start });
         let placements_before = self.placements.len();
+        let section_index = u32::try_from(self.output_sections.len())
+            .context("Wasm linker script has too many output sections")?;
 
         for command in &section.commands {
             match command {
                 ContentsCommand::Matcher(matcher) => {
-                    self.apply_matcher(matcher, Some((vma_start, lma_start)))?;
+                    self.apply_matcher(matcher, Some((vma_start, lma_start, section_index)))?;
                 }
                 ContentsCommand::SymbolAssignment(assignment) => {
                     let value = self.eval(&assignment.expr)?;
@@ -795,7 +803,7 @@ where
     fn apply_matcher(
         &mut self,
         matcher: &Matcher<'_>,
-        section_base: Option<(u64, u64)>,
+        section: Option<(u64, u64, u32)>,
     ) -> Result<()> {
         if matcher.input_file_pattern.is_some() {
             return Err(unsupported(
@@ -833,8 +841,8 @@ where
             }
             for index in matches {
                 let spec = self.remaining[index].take().unwrap();
-                if let Some((section_vma_start, section_lma_start)) = section_base {
-                    self.place_spec(&spec, section_vma_start, section_lma_start)?;
+                if let Some((section_vma_start, section_lma_start, section_index)) = section {
+                    self.place_spec(&spec, section_vma_start, section_lma_start, section_index)?;
                 }
             }
         }
@@ -846,6 +854,7 @@ where
         spec: &SegmentSpec,
         section_vma_start: u64,
         section_lma_start: u64,
+        section_index: u32,
     ) -> Result<()> {
         let alignment = spec.alignment.max(1);
         let vma = align_up(
@@ -887,11 +896,18 @@ where
         check_address(self.is_64, vma_end, self.path, "data segment VMA end")?;
         check_address(self.is_64, lma_end, self.path, "data segment LMA end")?;
 
+        let order = self.next_order;
+        self.next_order = self
+            .next_order
+            .checked_add(1)
+            .context("Wasm linker script has too many placed data segments")?;
         self.placements.push(SegmentPlacement {
             object_index: spec.object_index,
             layout_index: spec.layout_index,
             vma,
             lma,
+            section_index,
+            order,
         });
         self.placed_vma
             .insert((spec.object_index, spec.original_index), vma);

@@ -76,6 +76,10 @@ pub struct WasmArgs {
     pub(crate) linker_script_path: Option<PathBuf>,
     /// Emit the placement manifest custom section (`--wasm-manifest`).
     pub(crate) emit_manifest: bool,
+    /// Emit linker-script output sections as passive Wasm data segments.
+    pub(crate) passive_segments: bool,
+    /// Omit all defined and imported linear memory in passive-segment mode.
+    pub(crate) passive_no_memory: bool,
 }
 
 impl WasmArgs {
@@ -132,6 +136,8 @@ impl Default for WasmArgs {
             keep_sections: Vec::new(),
             linker_script_path: None,
             emit_manifest: false,
+            passive_segments: false,
+            passive_no_memory: false,
         }
     }
 }
@@ -555,6 +561,24 @@ fn setup_argument_parser() -> ArgumentParser<WasmArgs> {
         });
 
     parser
+        .declare()
+        .long("wasm-passive-segments")
+        .help("Emit linker-script output sections as passive Wasm data segments")
+        .execute(|args, _modifier_stack| {
+            args.passive_segments = true;
+            Ok(())
+        });
+
+    parser
+        .declare()
+        .long("wasm-passive-no-memory")
+        .help("Omit defined and imported linear memory in passive-segment mode")
+        .execute(|args, _modifier_stack| {
+            args.passive_no_memory = true;
+            Ok(())
+        });
+
+    parser
         .declare_with_optional_param()
         .long("import-memory")
         .help("Import the module's memory from <module>,<name> (default \"env\",\"memory\")")
@@ -684,6 +708,26 @@ mod tests {
     fn wasm_manifest_flag() {
         assert!(!parse_args(["-o", "out.wasm"]).emit_manifest);
         assert!(parse_args(["--wasm-manifest", "-o", "out.wasm"]).emit_manifest);
+    }
+
+    #[test]
+    fn wasm_passive_flags() {
+        let defaults = parse_args(["-o", "out.wasm"]);
+        assert!(!defaults.passive_segments);
+        assert!(!defaults.passive_no_memory);
+
+        let passive = parse_args(["--wasm-passive-segments", "-o", "out.wasm"]);
+        assert!(passive.passive_segments);
+        assert!(!passive.passive_no_memory);
+
+        let no_memory = parse_args([
+            "--wasm-passive-segments",
+            "--wasm-passive-no-memory",
+            "-o",
+            "out.wasm",
+        ]);
+        assert!(no_memory.passive_segments);
+        assert!(no_memory.passive_no_memory);
     }
 
     #[test]

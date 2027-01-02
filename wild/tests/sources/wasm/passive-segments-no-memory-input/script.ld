@@ -1,0 +1,5 @@
+SECTIONS {
+    .data : {
+        KEEP(*(.data))
+    }
+}

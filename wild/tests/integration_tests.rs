@@ -110,6 +110,14 @@
 //!   shared=true|false: Asserts the memory is shared.
 //!
 //! ExpectFuncTypeCount:{count} (Wasm) Asserts the type section has exactly {count} function types.
+//!
+//! ExpectDataSegmentCount:{count} (Wasm) Asserts the data section has exactly {count} entries.
+//!
+//! ExpectPassiveDataSegmentCount:{count} (Wasm) Asserts the data section has exactly {count}
+//! passive entries.
+//!
+//! ExpectPassiveDataSegment:{index}=0x{hex_bytes} (Wasm) Asserts that the data segment at
+//! {index} is passive and has the supplied bytes.
 
 //! ExpectSection:{section_name} [properties] Checks that the specified section exists in the
 //! output binary. Optional properties:
@@ -606,6 +614,7 @@ struct WasmModuleInfo {
     export_global_indices: HashMap<String, u32>,
     memories: Vec<wasmparser::MemoryType>,
     memory_imports: Vec<(String, String, wasmparser::MemoryType)>,
+    data_segments: Vec<(bool, Vec<u8>)>,
 }
 
 fn i32_const_from_expr(expr: &wasmparser::ConstExpr<'_>) -> Option<i32> {
@@ -643,6 +652,7 @@ impl WasmModuleInfo {
         let mut export_global_indices = HashMap::new();
         let mut memories = Vec::new();
         let mut memory_imports = Vec::new();
+        let mut data_segments = Vec::new();
 
         for payload in Parser::new(0).parse_all(&bytes) {
             match payload? {
@@ -734,8 +744,17 @@ impl WasmModuleInfo {
                 Payload::CodeSectionStart { .. } => {
                     section_names.insert("Code".to_owned());
                 }
-                Payload::DataSection(_) => {
+                Payload::DataSection(section) => {
                     section_names.insert("Data".to_owned());
+                    for segment in section {
+                        let segment = segment.with_context(|| {
+                            format!("Invalid data segment in {}", path.display())
+                        })?;
+                        data_segments.push((
+                            matches!(segment.kind, wasmparser::DataKind::Passive),
+                            segment.data.to_vec(),
+                        ));
+                    }
                 }
                 Payload::DataCountSection { .. } => {
                     section_names.insert("DataCount".to_owned());
@@ -761,6 +780,7 @@ impl WasmModuleInfo {
             export_global_indices,
             memories,
             memory_imports,
+            data_segments,
         })
     }
 
@@ -1044,6 +1064,59 @@ impl WasmModuleInfo {
                 memory.maximum.is_some(),
                 "Expected shared memory {index} to have a maximum in {linker_name} output ({})",
                 self.path.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_data_segments(
+        &self,
+        expected_count: Option<usize>,
+        expected_passive_count: Option<usize>,
+        expected_passive: &[(usize, Vec<u8>)],
+        linker_name: &str,
+    ) -> Result {
+        if let Some(expected) = expected_count {
+            ensure!(
+                self.data_segments.len() == expected,
+                "Expected {expected} data segment(s) in {linker_name} output ({}), found {}",
+                self.path.display(),
+                self.data_segments.len()
+            );
+        }
+        if let Some(expected) = expected_passive_count {
+            let actual = self
+                .data_segments
+                .iter()
+                .filter(|(is_passive, _)| *is_passive)
+                .count();
+            ensure!(
+                actual == expected,
+                "Expected {expected} passive data segment(s) in {linker_name} output ({}), found {actual}",
+                self.path.display()
+            );
+        }
+        for (index, expected_bytes) in expected_passive {
+            let Some((is_passive, data)) = self.data_segments.get(*index) else {
+                bail!(
+                    "Expected passive data segment {index} in {linker_name} output ({}), but the \
+                     module has only {} data segment(s)",
+                    self.path.display(),
+                    self.data_segments.len()
+                );
+            };
+            ensure!(
+                *is_passive,
+                "Expected data segment {index} to be passive in {linker_name} output ({})",
+                self.path.display()
+            );
+            ensure!(
+                data == expected_bytes,
+                "Expected passive data segment {index} bytes 0x{} in {linker_name} output ({}), \
+                 found 0x{}",
+                hex::encode(expected_bytes),
+                self.path.display(),
+                hex::encode(data)
             );
         }
         Ok(())
@@ -2142,6 +2215,12 @@ struct Assertions {
     expected_memory_import: Option<ExpectedMemoryImport>,
     /// Wasm: total number of function types in the type section.
     expected_func_type_count: Option<usize>,
+    /// Wasm: total number of entries in the data section.
+    expected_data_segment_count: Option<usize>,
+    /// Wasm: number of passive entries in the data section.
+    expected_passive_segment_count: Option<usize>,
+    /// Wasm: `(index, expected_payload)` for passive data segments.
+    expected_passive_data_segments: Vec<(usize, Vec<u8>)>,
 
     relr_count: Option<u64>,
     expected_gdb_index_cu_count: Option<usize>,
@@ -2801,6 +2880,37 @@ fn process_directive(
                     .parse()
                     .with_context(|| format!("Invalid ExpectFuncTypeCount: `{arg}`"))?,
             );
+        }
+        "ExpectDataSegmentCount" => {
+            config.assertions.expected_data_segment_count = Some(
+                arg.trim()
+                    .parse()
+                    .with_context(|| format!("Invalid ExpectDataSegmentCount: `{arg}`"))?,
+            );
+        }
+        "ExpectPassiveDataSegmentCount" => {
+            config.assertions.expected_passive_segment_count = Some(
+                arg.trim()
+                    .parse()
+                    .with_context(|| format!("Invalid ExpectPassiveDataSegmentCount: `{arg}`"))?,
+            );
+        }
+        "ExpectPassiveDataSegment" => {
+            let (index_str, hex_str) = arg.split_once('=').with_context(|| {
+                format!("ExpectPassiveDataSegment requires index=0xhex_bytes, got `{arg}`")
+            })?;
+            let index = index_str.trim().parse::<usize>().with_context(|| {
+                format!("Invalid index in ExpectPassiveDataSegment: `{index_str}`")
+            })?;
+            let hex_str = hex_str.trim().strip_prefix("0x").with_context(|| {
+                format!("ExpectPassiveDataSegment value must start with 0x, got `{hex_str}`")
+            })?;
+            let expected_bytes = hex::decode(hex_str)
+                .with_context(|| format!("Invalid hex in ExpectPassiveDataSegment: {hex_str}"))?;
+            config
+                .assertions
+                .expected_passive_data_segments
+                .push((index, expected_bytes));
         }
         "ExpectSection" => {
             let arg = arg.trim();
@@ -5653,6 +5763,9 @@ impl Assertions {
             expect_shared_memory: self.expect_shared_memory,
             expected_memory_import: self.expected_memory_import.clone(),
             expected_func_type_count: self.expected_func_type_count,
+            expected_data_segment_count: self.expected_data_segment_count,
+            expected_passive_segment_count: self.expected_passive_segment_count,
+            expected_passive_data_segments: self.expected_passive_data_segments.clone(),
             ..Default::default()
         };
         ensure!(
@@ -5696,6 +5809,12 @@ impl Assertions {
         )?;
         info.ensure_shared_memory(self.expect_shared_memory, linker_name)?;
         info.ensure_memory_import(self.expected_memory_import.as_ref(), linker_name)?;
+        info.ensure_data_segments(
+            self.expected_data_segment_count,
+            self.expected_passive_segment_count,
+            &self.expected_passive_data_segments,
+            linker_name,
+        )?;
         self.verify_strings(&info.bytes)?;
         Ok(())
     }
